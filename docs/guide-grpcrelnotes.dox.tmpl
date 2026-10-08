@@ -14,4 +14,10 @@
       (<a href="https://github.com/qoretechnologies/qore/issues/7562">qore#7562</a>)
     - the module's action, option and field names are in sentence case
       (<a href="https://github.com/qoretechnologies/qore/issues/7749">qore#7749</a>)
+    - a Salesforce Pub/Sub subscription applies the server's reported credit before it delivers a response's events,
+      and counts each \c FetchRequest under the lock held while the request is written, so a fast response cannot
+      overwrite the credit before the request is counted; credit granted with
+      @ref SalesforcePubSubDataProvider::SalesforcePubSubSubscription::replenish() "replenish()" during delivery
+      is kept, and concurrent default top-ups share one deficit instead of each claiming it
+      (<a href="https://github.com/qoretechnologies/qore/issues/8396">qore#8396</a>)
 */
