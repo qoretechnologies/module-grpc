@@ -922,8 +922,11 @@ public class GrpcAsyncStreamTest inherits QUnit::Test {
         assertTrue(stream.isActive());
 
         # tearing the server down under an open stream must surface a terminal
-        # event rather than leaving the stream hanging
-        env.stop();
+        # event rather than leaving the stream hanging; the server goes down while
+        # its handler is still parked: TestEnv::stop() releases the handler first,
+        # and a handler that returns before the connection closes ends the call
+        # with OK trailers, which the client may receive before the close
+        env.server.shutdown();
 
         assertTrue(sink.waitForTerminal(30s), "a dead peer must end the stream");
         assertFalse(stream.isActive());
