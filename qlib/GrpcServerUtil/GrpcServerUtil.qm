@@ -31,7 +31,7 @@
 %requires(reexport) GrpcUtil
 
 module GrpcServerUtil {
-    version = "1.0";
+    version = "1.1";
     desc = "Qore gRPC server module";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-grpc";
@@ -66,6 +66,14 @@ module GrpcServerUtil {
     Code that used the server classes through \c %requires GrpcUtil must use \c %requires GrpcServerUtil instead.
 
     @section grpcserverutil_server_usage Server Usage
+
+    @subsection grpcserverutil_handler_errors Handler exceptions
+
+    A handler can raise any of the 16 gRPC error statuses by throwing an exception named \c GRPC- followed by the
+    status name with underscores replaced by hyphens. For example, \c GRPC-UNAVAILABLE returns
+    @ref Qore::GRPC_STATUS_UNAVAILABLE to the client. The aliases \c GRPC-TIMEOUT and \c FUTURE-TIMEOUT return
+    \c DEADLINE_EXCEEDED and \c HTTP-BODY-TOO-LARGE returns \c RESOURCE_EXHAUSTED. Other exceptions return
+    \c INTERNAL.
 
     @subsection grpcserverutil_server_basic Basic Server
 
@@ -154,6 +162,10 @@ GrpcChannel channel("https://localhost:" + port);
 */
 
 /** @page grpcserverutilreleasenotes GrpcServerUtil Release Notes
+
+    @section grpcserverutil_v1_1 GrpcServerUtil Module Version 1.1
+    - @ref grpcserverutil_handler_errors "Handler exceptions" now map all gRPC error names to their corresponding
+      statuses, including \c GRPC-UNAVAILABLE (<a href="https://github.com/qoretechnologies/qore/issues/9582">qore#9582</a>)
 
     @section grpcserverutil_v1_0 GrpcServerUtil Module Version 1.0
     - initial release

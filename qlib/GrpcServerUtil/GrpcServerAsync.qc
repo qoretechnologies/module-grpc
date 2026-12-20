@@ -781,24 +781,41 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
     #! Map a Qore exception err-string to a gRPC status code
     private int exceptionToStatusCode(string err) {
         switch (err) {
+            case "GRPC-CANCELLED":
+                return GRPC_STATUS_CANCELLED;
+            case "GRPC-UNKNOWN":
+                return GRPC_STATUS_UNKNOWN;
+            case "GRPC-INVALID-ARGUMENT":
+                return GRPC_STATUS_INVALID_ARGUMENT;
+            case "GRPC-DEADLINE-EXCEEDED":
             case "GRPC-TIMEOUT":
             case "FUTURE-TIMEOUT":
                 return GRPC_STATUS_DEADLINE_EXCEEDED;
-            case "GRPC-CANCELLED":
-                return GRPC_STATUS_CANCELLED;
             case "GRPC-NOT-FOUND":
                 return GRPC_STATUS_NOT_FOUND;
-            case "GRPC-INVALID-ARGUMENT":
-                return GRPC_STATUS_INVALID_ARGUMENT;
-            case "GRPC-UNAUTHENTICATED":
-                return GRPC_STATUS_UNAUTHENTICATED;
+            case "GRPC-ALREADY-EXISTS":
+                return GRPC_STATUS_ALREADY_EXISTS;
             case "GRPC-PERMISSION-DENIED":
                 return GRPC_STATUS_PERMISSION_DENIED;
-            case "GRPC-UNIMPLEMENTED":
-                return GRPC_STATUS_UNIMPLEMENTED;
             case "GRPC-RESOURCE-EXHAUSTED":
             case "HTTP-BODY-TOO-LARGE":
                 return GRPC_STATUS_RESOURCE_EXHAUSTED;
+            case "GRPC-FAILED-PRECONDITION":
+                return GRPC_STATUS_FAILED_PRECONDITION;
+            case "GRPC-ABORTED":
+                return GRPC_STATUS_ABORTED;
+            case "GRPC-OUT-OF-RANGE":
+                return GRPC_STATUS_OUT_OF_RANGE;
+            case "GRPC-UNIMPLEMENTED":
+                return GRPC_STATUS_UNIMPLEMENTED;
+            case "GRPC-INTERNAL":
+                return GRPC_STATUS_INTERNAL;
+            case "GRPC-UNAVAILABLE":
+                return GRPC_STATUS_UNAVAILABLE;
+            case "GRPC-DATA-LOSS":
+                return GRPC_STATUS_DATA_LOSS;
+            case "GRPC-UNAUTHENTICATED":
+                return GRPC_STATUS_UNAUTHENTICATED;
             default:
                 return GRPC_STATUS_INTERNAL;
         }

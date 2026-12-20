@@ -1,5 +1,6 @@
 #!/usr/bin/env qore
 # -*- mode: qore; indent-tabs-mode: nil -*-
+# test-platform: macos - HTTP/2 streams on a loopback listener
 
 /*
     Copyright (C) 2026 Qore Technologies, s.r.o., all rights reserved
@@ -124,6 +125,7 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
         addTestCase("helper: stream not writable errors", \testNotWritableErrors());
         addTestCase("helper: HTTP/2 error codes to status codes", \testHttp2ErrorToStatus());
         addTestCase("helper: call errors to status codes", \testErrorToStatus());
+        addTestCase("handler exceptions reach the client as gRPC status trailers", \testHandlerStatus());
         addTestCase("write after the server finished the call", \testWriteAfterServerFinished());
         addTestCase("write on a stream that is no longer writable", \testWriteNotWritable());
         addTestCase("write rethrows other errors", \testWriteOtherError());
@@ -142,9 +144,12 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
         server.registerHandler("TestService", "BidiStream",
             sub(GrpcServerStream stream, hash<string, string> metadata) {
                 # reject the call without reading the request stream
+                if (metadata."x-test-error") {
+                    throw metadata."x-test-error", "handler failure";
+                }
                 throw "GRPC-NOT-FOUND", "no such item";
             });
-        port = server.addInsecurePort("localhost:0");
+        port = server.addInsecurePort("127.0.0.1:0");
         server.start();
         on_exit server.shutdown();
 
@@ -194,8 +199,45 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
         assertEq(GRPC_STATUS_INTERNAL, GrpcHelper::errorToStatusCode({"err": "OTHER", "desc": "x"}));
     }
 
+    #! Check all error statuses, the existing aliases and the fallback on a real stream (qore#9582).
+    testHandlerStatus() {
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        GrpcClient client(channel, schema, "TestService");
+        hash<string, int> expected = {
+            "GRPC-UNAVAILABLE": GRPC_STATUS_UNAVAILABLE,
+            "GRPC-CANCELLED": GRPC_STATUS_CANCELLED,
+            "GRPC-UNKNOWN": GRPC_STATUS_UNKNOWN,
+            "GRPC-INVALID-ARGUMENT": GRPC_STATUS_INVALID_ARGUMENT,
+            "GRPC-DEADLINE-EXCEEDED": GRPC_STATUS_DEADLINE_EXCEEDED,
+            "GRPC-NOT-FOUND": GRPC_STATUS_NOT_FOUND,
+            "GRPC-ALREADY-EXISTS": GRPC_STATUS_ALREADY_EXISTS,
+            "GRPC-PERMISSION-DENIED": GRPC_STATUS_PERMISSION_DENIED,
+            "GRPC-RESOURCE-EXHAUSTED": GRPC_STATUS_RESOURCE_EXHAUSTED,
+            "GRPC-FAILED-PRECONDITION": GRPC_STATUS_FAILED_PRECONDITION,
+            "GRPC-ABORTED": GRPC_STATUS_ABORTED,
+            "GRPC-OUT-OF-RANGE": GRPC_STATUS_OUT_OF_RANGE,
+            "GRPC-UNIMPLEMENTED": GRPC_STATUS_UNIMPLEMENTED,
+            "GRPC-INTERNAL": GRPC_STATUS_INTERNAL,
+            "GRPC-DATA-LOSS": GRPC_STATUS_DATA_LOSS,
+            "GRPC-UNAUTHENTICATED": GRPC_STATUS_UNAUTHENTICATED,
+            "GRPC-TIMEOUT": GRPC_STATUS_DEADLINE_EXCEEDED,
+            "FUTURE-TIMEOUT": GRPC_STATUS_DEADLINE_EXCEEDED,
+            "HTTP-BODY-TOO-LARGE": GRPC_STATUS_RESOURCE_EXHAUSTED,
+            "OTHER-ERROR": GRPC_STATUS_INTERNAL,
+        };
+        foreach string err in (keys expected) {
+            GrpcClientStream stream = client.bidiStream("BidiStream",
+                <GrpcCallOptions>{"metadata": {"x-test-error": err}});
+            assertNothing(stream.read(30s), err);
+            hash<GrpcCallResult> result = stream.finish();
+            assertEq(expected{err}, result.status_code, err);
+            assertEq(err + ": handler failure", result.status_message, err);
+        }
+    }
+
     testWriteAfterServerFinished() {
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
@@ -212,7 +254,7 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
     }
 
     testWriteNotWritable() {
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
 
         foreach string err in ("HTTPCLIENT-STREAM-CLOSED", "HTTP2-STREAM-CLOSED", "HTTP2-STREAM-RESET",
@@ -245,7 +287,7 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
     }
 
     testWriteOtherError() {
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
         ScriptedStream scripted = getScriptedStream(channel);
         scripted.data_error = {"err": "SOCKET-SEND-ERROR", "desc": "broken"};
@@ -254,7 +296,7 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
     }
 
     testFinishServerStatus() {
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
         ScriptedStream scripted = getScriptedStream(channel);
         scripted.close_error = {"err": "HTTP2-STREAM-RESET", "desc": "stream 1 was reset by peer (error code 7)"};
@@ -278,7 +320,7 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
     }
 
     testFinishResetStatus() {
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
         ScriptedStream scripted = getScriptedStream(channel);
         scripted.close_error = {"err": "HTTP2-STREAM-RESET", "desc": "stream 1 was reset by peer (error code 8)"};
@@ -292,7 +334,7 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
     }
 
     testFinishCloseErrorStatus() {
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
         ScriptedStream scripted = getScriptedStream(channel);
         scripted.close_error = {"err": "HTTP2-STREAM-RESET", "desc": "stream 1 was reset by peer (error code 7)"};
@@ -306,7 +348,7 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
     }
 
     testAsyncNotWritable() {
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
 
         ScriptedStream scripted = getScriptedStream(channel);
@@ -344,7 +386,7 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
     }
 
     testAsyncCancelRace() {
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
 
         # the transport reports the stream closed without an error after the cancel
@@ -396,7 +438,7 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
     }
 
     testUnaryReset() {
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
