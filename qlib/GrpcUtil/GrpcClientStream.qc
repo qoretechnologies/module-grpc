@@ -46,6 +46,19 @@ stream.write({"name": "msg2"});
 stream.writesDone();
 hash<GrpcCallResult> result = stream.finish();
     @endcode
+
+    If not all messages can be sent, for example because their source fails, call @ref cancel(): @ref finish() ends the
+    client's messages, so that the server takes those sent until then as the complete request
+    @code{.py}
+GrpcClientStream stream = client.clientStream("ClientStream");
+{
+    on_error {
+        stream.cancel();
+    }
+    map stream.write($1), source;
+}
+hash<GrpcCallResult> result = stream.finish();
+    @endcode
 */
 public class GrpcClientStream {
     private {
@@ -72,6 +85,12 @@ public class GrpcClientStream {
 
         #! The error that ended the stream locally, reported by finish()
         *hash<ExceptionInfo> m_error;
+
+        #! The error of the last write(), if its message could not be encoded and was not sent
+        *hash<ExceptionInfo> m_write_error;
+
+        #! Whether cancel() has been called before the call finished
+        bool m_cancelled = False;
 
         #! Last response body decoded (for client-streaming finish())
         hash<auto> m_last_body;
@@ -160,6 +179,9 @@ public class GrpcClientStream {
         @throw GRPC-STREAM-ERROR if the stream is not writable: the write side has been closed, or the server has
         finished the call, in which case @ref finish() returns the call's status; for a failed send, the exception's
         \c arg is the transport error
+
+        @note a message that cannot be encoded is not sent; unless another message is sent or @ref writesDone() is
+        called after that, @ref finish() cancels the call instead of ending the client's messages
     */
     write(hash<auto> message) {
         if (m_writes_done) {
@@ -168,9 +190,15 @@ public class GrpcClientStream {
         if (m_reads_done) {
             throw "GRPC-STREAM-ERROR", "the call has finished; call finish() for its status";
         }
-        binary encoded = m_schema.encode(m_write_type, message);
-        binary framed = GrpcHelper::frameMessage(encoded);
+        binary framed;
+        try {
+            framed = GrpcHelper::frameMessage(m_schema.encode(m_write_type, message));
+        } catch (hash<ExceptionInfo> ex) {
+            m_write_error = ex;
+            rethrow;
+        }
         send(framed, False);
+        remove m_write_error;
     }
 
     #! Signal that no more messages will be written
@@ -209,11 +237,15 @@ public class GrpcClientStream {
     /** Automatically calls writesDone() if not already called.
         Reads any remaining messages and extracts the gRPC status.
 
+        The server takes the messages sent until then as the complete request: call @ref cancel() instead of or before
+        this method if not all messages were sent.  If the last @ref write() failed because its message could not be
+        encoded, this method cancels the call.
+
         @return a @ref Qore::Grpc::GrpcCallResult with response body and status info; a status the server sent always wins; if
         the stream ended without one, the status is derived from the error that ended it (see
         @ref Grpc::GrpcHelper::errorToStatusCode()): \c GRPC_STATUS_RESOURCE_EXHAUSTED for a message
-        over the maximum message size, the status for the HTTP/2 error code of a stream reset, and otherwise
-        \c GRPC_STATUS_INTERNAL
+        over the maximum message size, the status for the HTTP/2 error code of a stream reset, \c GRPC_STATUS_CANCELLED
+        for a call cancelled with @ref cancel(), and otherwise \c GRPC_STATUS_INTERNAL
 
         @note this method does not raise for a failed half-close or a failed read; the failure is reported in the
         result
@@ -224,8 +256,16 @@ public class GrpcClientStream {
     hash<GrpcCallResult> finish() {
         # Auto-close writes if needed; a failed half-close must not hide the status the server sent
         *hash<ExceptionInfo> close_error;
+        if (m_write_error && !m_writes_done) {
+            # the request is not complete, and must not look so to the server (qoretechnologies/qore#9738)
+            m_error = m_error ?? m_write_error;
+            cancel();
+        }
         try {
-            writesDone();
+            # nothing may end the messages of a cancelled call
+            if (!m_cancelled) {
+                writesDone();
+            }
         } catch (hash<ExceptionInfo> ex) {
             close_error = ex;
         }
@@ -248,6 +288,9 @@ public class GrpcClientStream {
         if (error && result.status_code == GRPC_STATUS_OK) {
             result.status_code = GrpcHelper::errorToStatusCode(error);
             result.status_message = sprintf("%s: %s", error.err, error.desc);
+        } else if (m_cancelled && result.status_code == GRPC_STATUS_OK) {
+            result.status_code = GRPC_STATUS_CANCELLED;
+            result.status_message = "stream cancelled by client";
         }
         return result;
     }
@@ -261,8 +304,14 @@ public class GrpcClientStream {
 
     #! Cancel the stream
     /** Sends RST_STREAM to abort the stream. Any unread messages are discarded.
+
+        The server does not take the messages sent until then as the complete request.  If the call had not finished,
+        @ref finish() returns \c GRPC_STATUS_CANCELLED after that.
     */
     cancel() {
+        if (!m_reads_done) {
+            m_cancelled = True;
+        }
         m_reads_done = True;
         m_stream.cancel();
     }

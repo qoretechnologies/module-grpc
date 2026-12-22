@@ -1,0 +1,188 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*
+    Copyright (C) 2026 Qore Technologies, s.r.o., all rights reserved
+
+    A client stream whose messages cannot all be sent is not a complete request for the server
+    (qoretechnologies/qore#9738)
+*/
+
+%modern
+
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+
+%requires protobuf
+%requires grpc
+%requires GrpcUtil
+%requires GrpcServerUtil
+%requires GrpcDataProvider
+
+%exec-class GrpcFailedSourceTest
+
+#! The bound on every blocking wait in this test: a hang guard only, never a timing assertion
+const Guard = 30s;
+
+public class GrpcFailedSourceTest inherits QUnit::Test {
+    private {
+        ProtobufSchema schema;
+        GrpcServer server;
+        int port;
+
+        #! the names received in a call and how its messages ended: "complete" or the error
+        Queue ends();
+
+        #! an entry for each message received
+        Queue messages();
+
+        #! a string that cannot be converted to UTF-8: half of a surrogate pair
+        const Unencodable = binary_to_string(<d800>, "UTF-16BE");
+    }
+
+    constructor() : Test("GrpcFailedSourceTest", "1.0") {
+        schema = new ProtobufSchema(get_script_dir(), "test.proto");
+
+        foreach string method in ("ClientStream", "BidiStream") {
+            addTestCase(method + ": a complete request", \completeTest(), method);
+            addTestCase(method + ": cancel() and then finish()", \cancelTest(), method);
+            addTestCase(method + ": finish() after a message that cannot be encoded", \encodeTest(), method);
+            addTestCase(method + ": a failed message is replaced or left out", \recoverTest(), method);
+            addTestCase(method + ": a message of a data provider request cannot be encoded", \providerTest(), method);
+        }
+        addTestCase("cancel() after the call has finished", \cancelFinishedTest());
+
+        server = new GrpcServer(schema);
+        server.registerHandler("TestService", "ClientStream",
+            hash<auto> sub(GrpcServerStream stream, hash<string, string> metadata) {
+                return {"message": receive(stream)};
+            });
+        server.registerHandler("TestService", "BidiStream",
+            sub(GrpcServerStream stream, hash<string, string> metadata) {
+                stream.write({"message": receive(stream)});
+            });
+        port = server.addInsecurePort("localhost:0");
+        server.start();
+        on_exit server.shutdown();
+
+        set_return_value(main());
+    }
+
+    #! receives all messages of a call and reports their end
+    private string receive(GrpcServerStream stream) {
+        string names;
+        try {
+            while (*hash<auto> msg = stream.read(Guard)) {
+                names += msg.name + " ";
+                messages.push(msg.name);
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            ends.push(names + ex.err);
+            rethrow;
+        }
+        ends.push(names + "complete");
+        return names;
+    }
+
+    private GrpcChannel getChannel() {
+        return new GrpcChannel("http://localhost:" + port);
+    }
+
+    #! starts a call whose first message has been received by the server
+    private GrpcClientStream open(GrpcChannel channel, string method) {
+        GrpcClient client(channel, schema, "TestService");
+        GrpcClientStream stream = method == "BidiStream" ? client.bidiStream(method) : client.clientStream(method);
+        stream.write({"name": "first"});
+        assertEq("first", messages.get(Guard));
+        return stream;
+    }
+
+    completeTest(string method) {
+        GrpcChannel channel = getChannel();
+        on_exit channel.shutdown();
+        GrpcClientStream stream = open(channel, method);
+        stream.write({"name": "second"});
+        hash<GrpcCallResult> result = stream.finish();
+        assertEq(GRPC_STATUS_OK, result.status_code);
+        assertEq("first second ", result.body.message);
+        assertEq("second", messages.get(Guard));
+        assertEq("first second complete", ends.get(Guard));
+    }
+
+    cancelTest(string method) {
+        GrpcChannel channel = getChannel();
+        on_exit channel.shutdown();
+        GrpcClientStream stream = open(channel, method);
+        stream.cancel();
+        hash<GrpcCallResult> result = stream.finish();
+        assertEq("first HTTP-BODY-INCOMPLETE", ends.get(Guard));
+        assertEq(GRPC_STATUS_CANCELLED, result.status_code);
+        assertEq("stream cancelled by client", result.status_message);
+        # the result does not change
+        assertEq(GRPC_STATUS_CANCELLED, stream.finish().status_code);
+    }
+
+    encodeTest(string method) {
+        GrpcChannel channel = getChannel();
+        on_exit channel.shutdown();
+        GrpcClientStream stream = open(channel, method);
+        assertThrows("PROTOBUF-FIELD-ERROR", \stream.write(), {"no_such_field": 1});
+        hash<GrpcCallResult> result = stream.finish();
+        assertEq("first HTTP-BODY-INCOMPLETE", ends.get(Guard));
+        assertEq(GRPC_STATUS_INTERNAL, result.status_code);
+        assertRegex("^PROTOBUF-FIELD-ERROR: ", result.status_message);
+    }
+
+    #! the caller decides that the request is complete
+    recoverTest(string method) {
+        GrpcChannel channel = getChannel();
+        on_exit channel.shutdown();
+        {
+            GrpcClientStream stream = open(channel, method);
+            assertThrows("PROTOBUF-FIELD-ERROR", \stream.write(), {"no_such_field": 1});
+            stream.write({"name": "other"});
+            assertEq(GRPC_STATUS_OK, stream.finish().status_code);
+            assertEq("other", messages.get(Guard));
+            assertEq("first other complete", ends.get(Guard));
+        }
+        {
+            GrpcClientStream stream = open(channel, method);
+            assertThrows("PROTOBUF-FIELD-ERROR", \stream.write(), {"no_such_field": 1});
+            stream.writesDone();
+            assertEq(GRPC_STATUS_OK, stream.finish().status_code);
+            assertEq("first complete", ends.get(Guard));
+        }
+    }
+
+    providerTest(string method) {
+        GrpcDataProvider::GrpcDataProvider provider({
+            "url": "http://localhost:" + port,
+            "schema": schema,
+        });
+        on_exit delete provider;
+        AbstractDataProvider call = provider.getChildProvider("TestService").getChildProvider(method);
+        assertThrows("ENCODING-CONVERSION-ERROR", sub () {
+            call.doRequest({
+                "messages": (
+                    {"name": "first", "id": 1},
+                    {"name": Unencodable, "id": 2},
+                ),
+            });
+        });
+        # the server does not wait for the rest of the request, although the provider's connection stays open; it can have
+        # got the first message or not when the call is cancelled
+        assertRegex("^(first )?HTTP-BODY-INCOMPLETE$", ends.get(Guard));
+        messages.clear();
+    }
+
+    cancelFinishedTest() {
+        GrpcChannel channel = getChannel();
+        on_exit channel.shutdown();
+        GrpcClientStream stream = open(channel, "ClientStream");
+        assertEq(GRPC_STATUS_OK, stream.finish().status_code);
+        assertEq("first complete", ends.get(Guard));
+        stream.cancel();
+        assertEq(GRPC_STATUS_OK, stream.finish().status_code);
+    }
+}

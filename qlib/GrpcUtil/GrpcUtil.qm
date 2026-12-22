@@ -30,7 +30,7 @@
 %requires AsyncSocketIo
 
 module GrpcUtil {
-    version = "1.0";
+    version = "1.1";
     desc = "Qore gRPC protocol module";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-grpc";
@@ -285,6 +285,12 @@ printf("Fields: %y\n", keys msg_schema.fields);
 */
 
 /** @page grpcutilreleasenotes GrpcUtil Release Notes
+
+    @section grpcutil_v1_1 GrpcUtil Module Version 1.1
+    - @ref Grpc::GrpcClientStream::finish() "GrpcClientStream::finish()" cancels the call and returns the error if the
+      last message could not be encoded, and returns \c GRPC_STATUS_CANCELLED after \c cancel(); before, the server
+      could take the messages sent until then as the complete request, and the status could be \c GRPC_STATUS_OK
+      (<a href="https://github.com/qoretechnologies/qore/issues/9738">qore#9738</a>)
 
     @section grpcutil_v1_0 GrpcUtil Module Version 1.0
     - initial release

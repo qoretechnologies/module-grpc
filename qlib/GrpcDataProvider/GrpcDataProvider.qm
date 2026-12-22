@@ -33,7 +33,7 @@
 %requires GrpcUtil
 
 module GrpcDataProvider {
-    version = "1.0";
+    version = "1.1";
     desc = "User module providing a data provider API for gRPC services";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-grpc";
@@ -403,6 +403,11 @@ events.stopEvents();
 */
 
 /** @page grpcdataproviderreleasenotes GrpcDataProvider Release Notes
+
+    @section grpcdataprovider_v1_1 GrpcDataProvider Module Version 1.1
+    - a client-streaming or bidirectional call is cancelled if one of its messages cannot be sent; before, the server
+      waited for the rest of the request
+      (<a href="https://github.com/qoretechnologies/qore/issues/9738">qore#9738</a>)
 
     @section grpcdataprovider_v1_0 GrpcDataProvider Module Version 1.0
     - initial release
