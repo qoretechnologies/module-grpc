@@ -149,6 +149,7 @@ public class GrpcMethodDataProvider inherits AbstractDataProvider {
     */
     private auto doRequestImpl(auto req, *hash<auto> request_options) {
         GrpcClient client(channel, schema, service_info.name);
+        req = GrpcTypeHelper::removeUnsetFields(req);
 
         # Build call options
         *hash<GrpcCallOptions> call_opts;

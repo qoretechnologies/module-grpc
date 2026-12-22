@@ -41,6 +41,32 @@
 
 public class GrpcDataProviderTest inherits QUnit::Test {
     private {
+        const OneofProto = "syntax = \"proto3\";
+package oneoftest;
+enum Kind { NONE = 0; SOME = 1; }
+message Sub { string value = 1; }
+message Choice {
+    string name = 1;
+    oneof choice {
+        string text = 2;
+        int32 number = 3;
+        bool flag = 4;
+        Kind kind = 5;
+        bytes data = 6;
+        Sub sub = 7;
+    }
+    optional int32 opt = 8;
+    repeated Choice more = 9;
+}
+service ChoiceService {
+    rpc Echo (Choice) returns (Choice);
+    rpc Watch (Choice) returns (stream Choice);
+    rpc Talk (stream Choice) returns (stream Choice);
+}
+";
+    }
+
+    private {
         string test_dir;
         string proto_content;
     }
@@ -88,6 +114,9 @@ public class GrpcDataProviderTest inherits QUnit::Test {
         addTestCase("type helper repeated fields", \testTypeHelperRepeatedFields());
         addTestCase("type helper map fields", \testTypeHelperMapFields());
         addTestCase("type helper enum fields", \testTypeHelperEnumFields());
+        addTestCase("Type helper: oneof fields", \testTypeHelperOneofFields());
+        addTestCase("Integration: oneof fields in requests and responses", \testIntegrationOneof());
+        addTestCase("Observable: oneof fields in requests and messages", \testObservableOneof());
 
         # Hierarchy traversal tests
         addTestCase("full hierarchy traversal", \testFullHierarchyTraversal());
@@ -645,6 +674,79 @@ public class GrpcDataProviderTest inherits QUnit::Test {
         assertEq("echo: two", result[1].message);
     }
 
+    #! the members of a oneof are optional: at most one of them is set (qore#9704)
+    testTypeHelperOneofFields() {
+        ProtobufSchema schema(OneofProto);
+        AbstractDataProviderType dt = GrpcTypeHelper::messageToDataType(schema, "oneoftest.Choice");
+        hash<string, AbstractDataField> fields = dt.getFields();
+        assertTrue(fields.name.isMandatory(), "a field outside of the oneof");
+        map assertFalse(fields{$1}.isMandatory(), $1), ("text", "number", "flag", "kind", "data", "sub", "opt");
+        assertEq("string", fields.text.getType().getBaseTypeName());
+        assertEq(2, fields.kind.getAllowedValues().size(), "enum values");
+
+        assertEq({"name": "a", "text": "x", "more": ()}, GrpcTypeHelper::removeUnsetFields(
+            dt.acceptsValue({"name": "a", "text": "x", "more": ()})));
+        assertEq({"name": "a", "more": ()}, GrpcTypeHelper::removeUnsetFields(
+            dt.acceptsValue({"name": "a", "more": ()})), "no member");
+        assertThrows("TYPE-VALUE-ERROR", sub () {
+            dt.acceptsValue({"name": "a", "sub": "x", "more": ()});
+        });
+        assertThrows("MISSING-VALUE-ERROR", sub () { dt.acceptsValue({"text": "x", "more": ()}); });
+    }
+
+    #! a request gives one member of a oneof, and the server and the client get its value (qore#9704)
+    testIntegrationOneof() {
+        ProtobufSchema schema(OneofProto);
+        GrpcServer server(schema);
+        server.registerHandler("ChoiceService", "Echo",
+            hash<auto> sub(hash<auto> request, hash<string, string> metadata) {
+                # "name" gives the member that is set: before qore#9704, the request also has the other members with
+                # their default values, and returning those as well would replace the value of the member
+                hash<auto> member;
+                if (request.name == "more") {
+                    member.more = map ("name": $1.name, "text": $1.text), request.more;
+                } else if (request.name != "none") {
+                    member = {request.name: request{request.name}};
+                }
+                return {"name": request.name} + member;
+            });
+        int port = server.addInsecurePort("127.0.0.1:0");
+        server.start();
+        on_exit server.shutdown();
+
+        GrpcDataProvider provider({"url": "http://127.0.0.1:" + string(port), "schema": schema});
+        AbstractDataProvider method = provider.getChildProvider("ChoiceService").getChildProvider("Echo");
+        foreach hash<auto> member in (
+            {"text": "x"},
+            {"number": 42},
+            {"flag": True},
+            {"kind": 1},
+            {"data": <0102>},
+            {"sub": {"value": "v"}},
+        ) {
+            string key = member.firstKey();
+            hash<auto> result = method.doRequest({"name": key, "more": ()} + member);
+            assertEq(key, result.name);
+            assertEq(member{key}, result{key}, key);
+        }
+        assertEq("none", method.doRequest({"name": "none", "more": ()}).name, "no member");
+
+        # an optional field without a value is not sent, also in a nested message
+        hash<auto> result = method.doRequest({"name": "text", "text": "x", "number": NOTHING, "flag": NULL,
+            "more": ()});
+        assertEq("x", result.text, "other members without a value");
+        result = method.doRequest({"name": "more", "more": (
+            {"name": "m", "text": "y", "number": NOTHING, "opt": NOTHING, "more": ()},
+        )});
+        assertEq("y", result.more[0].text, "nested message");
+
+        # nothing is removed but keys without a value
+        hash<auto> msg = {"a": (), "b": 0, "c": "", "d": False, "e": {}, "f": (1, 2), "g": <00>};
+        assertEq(msg, GrpcTypeHelper::removeUnsetFields(msg));
+        assertEq({"e": {}, "f": ({}, {"y": 1})}, GrpcTypeHelper::removeUnsetFields({"e": {"x": NOTHING},
+            "f": ({"x": NULL}, {"x": NOTHING, "y": 1})}));
+    }
+
     testIntegrationGrpcError() {
         ProtobufSchema schema(test_dir, "test.proto");
         GrpcServer server(schema);
@@ -770,6 +872,48 @@ public class GrpcDataProviderTest inherits QUnit::Test {
         assertEq(EVENT_GRPC_STREAM_MESSAGE, events[2].event_id);
         assertEq("msg 2 for World", events[2].data.message);
         assertEq(EVENT_GRPC_STREAM_COMPLETE, events[3].event_id);
+    }
+
+    #! the request of an observable and a message sent to a stream have no fields without a value (qore#9704)
+    testObservableOneof() {
+        ProtobufSchema schema(OneofProto);
+        GrpcServer server(schema);
+        server.registerHandler("ChoiceService", "Watch",
+            sub(hash<auto> request, GrpcServerStream stream, hash<string, string> metadata) {
+                stream.write({"name": request.name, "text": request.text});
+            });
+        server.registerHandler("ChoiceService", "Talk",
+            sub(GrpcServerStream stream, hash<string, string> metadata) {
+                while (*hash<auto> msg = stream.read()) {
+                    stream.write({"name": msg.name, "text": msg.text});
+                }
+            });
+        int port = server.addInsecurePort("127.0.0.1:0");
+        server.start();
+        on_exit server.shutdown();
+
+        GrpcDataProvider provider({"url": "http://127.0.0.1:" + string(port), "schema": schema});
+        hash<auto> msg = {"name": "a", "text": "x", "number": NOTHING, "flag": NULL, "more": ()};
+        foreach string name in ("Watch", "Talk") {
+            GrpcStreamEventDataProvider prov = cast<GrpcStreamEventDataProvider>(
+                provider.getChildProvider("ChoiceService").getChildProvider(name).getChildProvider("events"));
+            Queue events();
+            TestObserver observer(sub (string event_id, hash<auto> data) {
+                events.push({"id": event_id, "data": data});
+            });
+            if (name == "Watch") {
+                prov.setObserverRequest(msg);
+            }
+            prov.registerObserver(observer);
+            prov.observersReady();
+            on_exit prov.stopEvents();
+            if (name == "Talk") {
+                prov.sendMessage(MESSAGE_GRPC_STREAM_SEND, msg);
+            }
+            hash<auto> event = events.get(10s);
+            assertEq(EVENT_GRPC_STREAM_MESSAGE, event.id, name);
+            assertEq("x", event.data.text, name);
+        }
     }
 
     testObservableEventTypes() {

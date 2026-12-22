@@ -406,6 +406,9 @@ events.stopEvents();
 
     @section grpcdataprovider_v1_0 GrpcDataProvider Module Version 1.0
     - initial release
+    - the members of a \c oneof and proto3 \c optional fields are optional in request and response types, so that a
+      request can give just one member of a \c oneof; a field without a value is not sent
+      (<a href="https://github.com/qoretechnologies/qore/issues/9704">qore#9704</a>)
 */
 
 #! Contains all public definitions in the GrpcDataProvider module
