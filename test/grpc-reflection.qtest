@@ -334,8 +334,7 @@ public class GrpcReflectionTest inherits QUnit::Test {
         GrpcClient client(channel, refl_schema, "ServerReflection");
         GrpcClientStream stream = client.bidiStream("ServerReflectionInfo");
 
-        # Send a request with only the host field set; proto3 oneof fields all
-        # default to empty string, so this falls through to list_services
+        # Send a request with only the host field set: without a member of the oneof, it is a list_services request
         stream.write({"host": "localhost"});
         stream.writesDone();
 

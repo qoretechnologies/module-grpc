@@ -226,9 +226,9 @@ public class GrpcReflectionService {
 
     #! Processes a single reflection request and returns the response
     private hash<auto> processRequest(hash<auto> req) {
-        # Proto3 oneof: all fields have default values (empty string for strings).
-        # Check fields with non-empty values first; list_services is checked last
-        # because it's the only request that sends an empty string as its value.
+        # Only one member of the oneof is set in a request. The protobuf module gives just that member, or, before
+        # qore#9704, also the other members with their default value (an empty string), so that a member is only
+        # known to be set when it is not empty
         if (req.file_containing_symbol.val()) {
             return handleFileContainingSymbol(req.file_containing_symbol);
         }
@@ -247,13 +247,8 @@ public class GrpcReflectionService {
                 },
             };
         }
-        if (req.list_services.type() == "string") {
-            # list_services sends empty string ""; check last since all oneof
-            # fields default to "" in proto3
-            return handleListServices();
-        }
-        return makeErrorResponse(GRPC_STATUS_INVALID_ARGUMENT,
-            "unknown reflection request type");
+        # list_services is normally sent with an empty string; a request without any member is answered in the same way
+        return handleListServices();
     }
 
     #! Handles a list_services request

@@ -57,7 +57,7 @@ public class GrpcTypeHelper {
         @param field_info the field info hash from messageSchema()
         @param visited set of already-visited types for cycle detection
 
-        @return a QoreDataField for the field
+        @return a QoreDataField for the field; the members of a oneof and proto3 \c optional fields are optional
     */
     static QoreDataField fieldToDataField(ProtobufSchema schema, string name,
             hash<auto> field_info, *hash<string, bool> visited) {
@@ -67,6 +67,12 @@ public class GrpcTypeHelper {
         # Wrap repeated fields in a list type
         if (field_info.label == "repeated" && field_info.type != "map") {
             field_type = new SoftListDataType(name, field_type);
+        }
+
+        # At most one member of a oneof is set, so none of them can be mandatory; messageSchema() reports a proto3
+        # "optional" field as the only member of a oneof of its own
+        if (field_info.oneof) {
+            field_type = field_type.getOrNothingType();
         }
 
         QoreDataField field(name, sprintf("Protobuf %s field", field_info.type), field_type);
@@ -80,6 +86,27 @@ public class GrpcTypeHelper {
         }
 
         return field;
+    }
+
+    #! Returns a message without the keys that have no value, also in nested messages
+    /** An optional field can be given without a value; the protobuf module does not take such a key as an unset field:
+        depending on its version, it raises an exception or sets the field to its default value, which also clears
+        the member of the same oneof that has a value.  An entry without a value is also removed from a map field.
+
+        @param msg the message, or a list of messages
+
+        @return the message without the keys that have no value
+    */
+    static auto removeUnsetFields(auto msg) {
+        switch (msg.typeCode()) {
+            case NT_HASH:
+                return (map {$1.key: GrpcTypeHelper::removeUnsetFields($1.value)}, msg.pairIterator(),
+                    exists $1.value && $1.value !== NULL) ?? {};
+            case NT_LIST:
+                # the elements of a repeated field have the same type; only those of messages need to be checked
+                return msg[0].typeCode() == NT_HASH ? (map GrpcTypeHelper::removeUnsetFields($1), msg) : msg;
+        }
+        return msg;
     }
 
     #! Maps a protobuf field info hash to a DataProvider type

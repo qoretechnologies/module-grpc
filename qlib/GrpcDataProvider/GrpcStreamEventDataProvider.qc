@@ -192,7 +192,7 @@ public class GrpcStreamEventDataProvider inherits AbstractDataProvider, DelayedO
             } else {
                 # Server-streaming: the request is sent and writes are half-closed
                 local_stream = client.serverStreamAsync(method_info.name,
-                    observer_request ?? {}, call_opts, stream_opts);
+                    GrpcTypeHelper::removeUnsetFields(observer_request ?? {}), call_opts, stream_opts);
             }
 
             bool stop_now;
@@ -320,7 +320,7 @@ public class GrpcStreamEventDataProvider inherits AbstractDataProvider, DelayedO
         if (!stream || stopping) {
             throw "GRPC-STREAM-ERROR", "stream is not active";
         }
-        stream.write(msg);
+        stream.write(GrpcTypeHelper::removeUnsetFields(msg));
     }
 
     #! Returns the message types supported by this provider
