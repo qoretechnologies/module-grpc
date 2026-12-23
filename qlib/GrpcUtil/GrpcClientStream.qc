@@ -86,8 +86,11 @@ public class GrpcClientStream {
         #! The error that ended the stream locally, reported by finish()
         *hash<ExceptionInfo> m_error;
 
-        #! The error of the last write(), if its message could not be encoded and was not sent
+        #! The error of the last write(), if none of its message was sent although the stream had not ended
         *hash<ExceptionInfo> m_write_error;
+
+        #! The error of a send on a stream that had not ended, if it is not known whether the data was sent
+        *hash<ExceptionInfo> m_send_error;
 
         #! Whether cancel() has been called before the call finished
         bool m_cancelled = False;
@@ -125,11 +128,15 @@ public class GrpcClientStream {
         @ref finish() returns \c RESOURCE_EXHAUSTED
     */
     *hash<auto> read(*timeout timeout) {
+        return readIntern(timeout ? timeout : 30s);
+    }
+
+    #! Reads the next message; see @ref read()
+    /** @param timeout the read timeout; 0 reads only what has arrived already
+    */
+    private *hash<auto> readIntern(timeout timeout) {
         if (m_reads_done) {
             return NOTHING;
-        }
-        if (!timeout) {
-            timeout = 30s;
         }
 
         while (True) {
@@ -179,14 +186,21 @@ public class GrpcClientStream {
         @throw GRPC-STREAM-ERROR if the stream is not writable: the write side has been closed, or the server has
         finished the call, in which case @ref finish() returns the call's status; for a failed send, the exception's
         \c arg is the transport error
+        @throw HTTP2-FLOW-CONTROL if the server did not take the data of earlier messages in time; the message was not
+        sent, and can be sent again
 
-        @note a message that cannot be encoded is not sent; unless another message is sent or @ref writesDone() is
-        called after that, @ref finish() cancels the call instead of ending the client's messages
+        @note if this method raises an exception because the message cannot be encoded, or with
+        \c HTTP2-FLOW-CONTROL, the message was not sent; unless another message is sent or @ref writesDone() is called
+        after that, @ref finish() cancels the call instead of ending the client's messages.  After any other error of a
+        send on a stream that has not ended, for example if the thread is cancelled, it is not known whether the
+        message was sent: this method and @ref writesDone() then raise \c GRPC-STREAM-ERROR, and @ref finish() cancels
+        the call.
     */
     write(hash<auto> message) {
         if (m_writes_done) {
             throw "GRPC-STREAM-ERROR", "the write side of the stream is closed";
         }
+        checkSendError();
         if (m_reads_done) {
             throw "GRPC-STREAM-ERROR", "the call has finished; call finish() for its status";
         }
@@ -194,11 +208,25 @@ public class GrpcClientStream {
         try {
             framed = GrpcHelper::frameMessage(m_schema.encode(m_write_type, message));
         } catch (hash<ExceptionInfo> ex) {
-            m_write_error = ex;
+            messageNotSent(ex);
             rethrow;
         }
         send(framed, False);
         remove m_write_error;
+    }
+
+    #! Records that a message of the request could not be made and is not sent
+    /** For classes that make the messages of this stream from other data: if this fails, @ref write() is not called,
+        and the stream cannot see that a message is missing.  The effect is that of a @ref write() whose message cannot
+        be encoded: unless another message is sent or @ref writesDone() is called after that, @ref finish() cancels the
+        call and returns the error.
+
+        @param ex the error
+
+        @since GrpcUtil 1.1
+    */
+    messageNotSent(hash<ExceptionInfo> ex) {
+        m_write_error = ex;
     }
 
     #! Signal that no more messages will be written
@@ -208,14 +236,24 @@ public class GrpcClientStream {
         Safe to call multiple times; subsequent calls are no-ops.
 
         @throw GRPC-STREAM-ERROR if the server reset the stream or the stream otherwise failed before the
-        half-close; the exception's \c arg is the transport error, and @ref finish() returns the call's status
+        half-close, or if it is not known whether an earlier message was sent (see @ref write()); the exception's
+        \c arg is the transport error, and @ref finish() returns the call's status
     */
     writesDone() {
         if (!m_writes_done) {
+            checkSendError();
             m_writes_done = True;
             # a half-close of a stream that has completed, or that the server closed cleanly, is a no-op; one that
             # the server reset with an error code raises the reset
             send(binary(), True);
+        }
+    }
+
+    #! Raises GRPC-STREAM-ERROR if it is not known whether an earlier message was sent
+    private checkSendError() {
+        if (m_send_error) {
+            throw "GRPC-STREAM-ERROR", sprintf("an earlier send failed (%s: %s); call finish() for the call's "
+                "status", m_send_error.err, m_send_error.desc), m_send_error;
         }
     }
 
@@ -225,6 +263,13 @@ public class GrpcClientStream {
             m_stream.sendData(data, end_stream);
         } catch (hash<ExceptionInfo> ex) {
             if (!GrpcHelper::isStreamNotWritableError(ex.err)) {
+                # the stream is still open: only for HTTP2-FLOW-CONTROL does the transport guarantee that no data was
+                # sent, so that the message can be sent again
+                if (ex.err == "HTTP2-FLOW-CONTROL" && !end_stream) {
+                    m_write_error = ex;
+                } else {
+                    m_send_error = ex;
+                }
                 rethrow;
             }
             m_writes_done = True;
@@ -238,11 +283,12 @@ public class GrpcClientStream {
         Reads any remaining messages and extracts the gRPC status.
 
         The server takes the messages sent until then as the complete request: call @ref cancel() instead of or before
-        this method if not all messages were sent.  If the last @ref write() failed because its message could not be
-        encoded, this method cancels the call.
+        this method if not all messages were sent.  If the last @ref write() failed and its message was not sent, or if
+        it is not known whether data was sent (see @ref write()), this method cancels the call and returns the error of
+        the failed send.  If the server had finished the call already, its status is returned instead.
 
-        @return a @ref Qore::Grpc::GrpcCallResult with response body and status info; a status the server sent always wins; if
-        the stream ended without one, the status is derived from the error that ended it (see
+        @return a @ref Qore::Grpc::GrpcCallResult with response body and status info; a status the server sent always
+        wins; if the stream ended without one, the status is derived from the error that ended it (see
         @ref Grpc::GrpcHelper::errorToStatusCode()): \c GRPC_STATUS_RESOURCE_EXHAUSTED for a message
         over the maximum message size, the status for the HTTP/2 error code of a stream reset, \c GRPC_STATUS_CANCELLED
         for a call cancelled with @ref cancel(), and otherwise \c GRPC_STATUS_INTERNAL
@@ -256,18 +302,20 @@ public class GrpcClientStream {
     hash<GrpcCallResult> finish() {
         # Auto-close writes if needed; a failed half-close must not hide the status the server sent
         *hash<ExceptionInfo> close_error;
-        if (m_write_error && !m_writes_done) {
-            # the request is not complete, and must not look so to the server (qoretechnologies/qore#9738)
-            m_error = m_error ?? m_write_error;
-            cancel();
-        }
-        try {
-            # nothing may end the messages of a cancelled call
-            if (!m_cancelled) {
-                writesDone();
+        # nothing may end the messages of a cancelled call
+        if (!m_cancelled) {
+            if (!m_write_error && !m_send_error) {
+                try {
+                    writesDone();
+                } catch (hash<ExceptionInfo> ex) {
+                    close_error = ex;
+                }
             }
-        } catch (hash<ExceptionInfo> ex) {
-            close_error = ex;
+            # the request is not complete, and must not look so to the server (qoretechnologies/qore#9738)
+            *hash<ExceptionInfo> unsent = m_send_error ?? (m_writes_done ? NOTHING : m_write_error);
+            if (unsent) {
+                cancelIncomplete(unsent);
+            }
         }
 
         # Drain remaining messages — catch errors so we can still return status
@@ -293,6 +341,30 @@ public class GrpcClientStream {
             result.status_message = "stream cancelled by client";
         }
         return result;
+    }
+
+    #! Cancels a call whose request is not complete, after reading what the server has sent already
+    /** @param error the error of the message that was not sent; it is the error of the call if the server had not
+        finished the call
+    */
+    private cancelIncomplete(hash<ExceptionInfo> error) {
+        on_exit {
+            cancel();
+        }
+        try {
+            # a status of the server that has arrived tells more than the error of the send
+            while (!m_reads_done) {
+                if (!readIntern(0s)) {
+                    break;
+                }
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            m_reads_done = True;
+            m_error = m_error ?? ex;
+        }
+        if (!m_reads_done) {
+            m_error = m_error ?? error;
+        }
     }
 
     #! Returns True if the stream has received END_STREAM from the server

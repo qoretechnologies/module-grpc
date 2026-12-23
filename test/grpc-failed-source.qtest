@@ -19,17 +19,99 @@
 %requires GrpcUtil
 %requires GrpcServerUtil
 %requires GrpcDataProvider
+%requires HttpClientIo
 
 %exec-class GrpcFailedSourceTest
 
 #! The bound on every blocking wait in this test: a hang guard only, never a timing assertion
 const Guard = 30s;
 
+#! A cleartext HTTP/2 server for one connection whose frames are sent by the test
+class RawServer {
+    public {
+        const FrameData = 0;
+        const FrameHeaders = 1;
+        const FrameRstStream = 3;
+        const FrameSettings = 4;
+        const FramePing = 6;
+        const FlagEndStream = 1;
+        const FlagAck = 1;
+        const FlagEndHeaders = 4;
+
+        string url;
+    }
+
+    private {
+        Socket listener();
+        Socket sock;
+    }
+
+    constructor() {
+        listener.bind("127.0.0.1:0", True);
+        listener.listen();
+        url = "http://127.0.0.1:" + listener.getSocketInfo().port;
+    }
+
+    #! Accepts the connection and sends the server's SETTINGS
+    accept() {
+        sock = listener.accept(Guard);
+        sock.recvBinary(24, Guard);
+        send(FrameSettings, 0, 0);
+    }
+
+    close() {
+        listener.close();
+        if (sock) {
+            sock.close();
+        }
+    }
+
+    send(int type, int flags, int stream_id, binary payload = binary()) {
+        sock.send(parse_hex_string(sprintf("%06x%02x%02x%08x", payload.size(), type, flags, stream_id)) + payload);
+    }
+
+    #! Returns the next frame; SETTINGS and PING frames are acknowledged
+    hash<auto> read() {
+        binary hdr = sock.recvBinary(9, Guard);
+        int len = (get_byte(hdr, 0) << 16) | (get_byte(hdr, 1) << 8) | get_byte(hdr, 2);
+        hash<auto> f = {
+            "type": get_byte(hdr, 3),
+            "flags": get_byte(hdr, 4),
+            "stream_id": (get_byte(hdr, 7) << 8) | get_byte(hdr, 8),
+            "payload": len ? sock.recvBinary(len, Guard) : binary(),
+        };
+        if ((f.type == FrameSettings || f.type == FramePing) && !(f.flags & FlagAck)) {
+            send(f.type, FlagAck, 0, f.type == FramePing ? f.payload : binary());
+        }
+        return f;
+    }
+
+    #! Returns after the client has processed the frames sent before
+    sync() {
+        # the second PING is read after the client has delivered what it read with the first one
+        for (int i = 0; i < 2; ++i) {
+            send(FramePing, 0, 0, <0000000000000000>);
+            hash<auto> f;
+            do {
+                f = read();
+            } while (f.type != FramePing || !(f.flags & FlagAck));
+        }
+    }
+
+    #! Returns a header field as a literal without indexing
+    static binary field(string name, string value) {
+        return parse_hex_string(sprintf("00%02x", name.size())) + binary(name)
+            + parse_hex_string(sprintf("%02x", value.size())) + binary(value);
+    }
+}
+
 public class GrpcFailedSourceTest inherits QUnit::Test {
     private {
         ProtobufSchema schema;
         GrpcServer server;
         int port;
+        GrpcServer flight_server;
+        int flight_port;
 
         #! the names received in a call and how its messages ended: "complete" or the error
         Queue ends();
@@ -52,6 +134,16 @@ public class GrpcFailedSourceTest inherits QUnit::Test {
             addTestCase(method + ": a message of a data provider request cannot be encoded", \providerTest(), method);
         }
         addTestCase("cancel() after the call has finished", \cancelFinishedTest());
+        foreach string method in ("ClientStream", "BidiStream") {
+            addTestCase(method + ": the server does not take a message in time", \stallTest(), (method, False));
+            addTestCase(method + ": the thread is cancelled in a write()", \stallTest(), (method, True));
+            addTestCase(method + ": a status arrived before the write() failed", \answeredTest(), method);
+        }
+        foreach string method in ("DoPut", "DoExchange") {
+            addTestCase(method + ": a batch that cannot be converted", \flightTest(), method);
+            addTestCase(method + ": a failed batch is replaced or left out", \flightRecoverTest(), method);
+            addTestCase(method + ": a first message that cannot be encoded", \flightDescriptorTest(), method);
+        }
 
         server = new GrpcServer(schema);
         server.registerHandler("TestService", "ClientStream",
@@ -65,6 +157,19 @@ public class GrpcFailedSourceTest inherits QUnit::Test {
         port = server.addInsecurePort("localhost:0");
         server.start();
         on_exit server.shutdown();
+
+        flight_server = new GrpcServer(FlightProto::get());
+        flight_server.registerHandler("FlightService", "DoPut",
+            hash<auto> sub(GrpcServerStream stream, hash<string, string> metadata) {
+                return {"app_metadata": binary(receiveBatches(stream))};
+            });
+        flight_server.registerHandler("FlightService", "DoExchange",
+            sub(GrpcServerStream stream, hash<string, string> metadata) {
+                stream.write({"app_metadata": binary(receiveBatches(stream))});
+            });
+        flight_port = flight_server.addInsecurePort("localhost:0");
+        flight_server.start();
+        on_exit flight_server.shutdown();
 
         set_return_value(main());
     }
@@ -83,6 +188,24 @@ public class GrpcFailedSourceTest inherits QUnit::Test {
         }
         ends.push(names + "complete");
         return names;
+    }
+
+    #! receives all messages of an Arrow Flight call and reports how many batches they had and their end
+    private string receiveBatches(GrpcServerStream stream) {
+        int count = 0;
+        try {
+            while (*hash<auto> msg = stream.read(Guard)) {
+                messages.push(msg.data_body ? "batch" : "schema");
+                if (msg.data_body) {
+                    ++count;
+                }
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            ends.push(count + " " + ex.err);
+            rethrow;
+        }
+        ends.push(count + " complete");
+        return count.toString();
     }
 
     private GrpcChannel getChannel() {
@@ -170,8 +293,8 @@ public class GrpcFailedSourceTest inherits QUnit::Test {
                 ),
             });
         });
-        # the server does not wait for the rest of the request, although the provider's connection stays open; it can have
-        # got the first message or not when the call is cancelled
+        # the server does not wait for the rest of the request, although the provider's connection stays open; it can
+        # have got the first message or not when the call is cancelled
         assertRegex("^(first )?HTTP-BODY-INCOMPLETE$", ends.get(Guard));
         messages.clear();
     }
@@ -184,5 +307,195 @@ public class GrpcFailedSourceTest inherits QUnit::Test {
         assertEq("first complete", ends.get(Guard));
         stream.cancel();
         assertEq(GRPC_STATUS_OK, stream.finish().status_code);
+    }
+
+    #! starts a call over a connection manager with the given request timeout, which also limits the wait of a send
+    private GrpcClientStream openLimited(HttpClientIo::HttpClientConnectionManager mgr, string url, string method,
+            reference<HttpClientIo::HttpClientStreamHandle> handle) {
+        string path = "/test.TestService/" + method;
+        handle = mgr.acquireStream(url);
+        handle.startStreaming("POST", path, GrpcHelper::buildRequestHeaders(path), True);
+        GrpcClientStream stream(handle, schema, "test.SimpleResponse", "test.SimpleRequest");
+        stream.write({"name": "first"});
+        return stream;
+    }
+
+    private static HttpClientIo::HttpClientConnectionManager getManager(timeout limit) {
+        return new HttpClientIo::HttpClientConnectionManager(<HttpClientIo::HttpClientConnectionManagerOptions>{
+            "protocol": "h2",
+            "request_timeout": limit,
+            "connect_timeout": Guard,
+        });
+    }
+
+    #! a message that was not sent while the stream stays open
+    stallTest(string method, bool cancelled) {
+        if (!Option::HAVE_LIBRARY_DEBUGGING) {
+            testSkip("the library is not built with debugging");
+        }
+        HttpClientIo::HttpClientConnectionManager mgr = getManager(cancelled ? Guard : 3s);
+        on_exit mgr.closeAll();
+        HttpClientIo::HttpClientStreamHandle handle;
+        GrpcClientStream stream = openLimited(mgr, "http://localhost:" + port, method, \handle);
+        assertEq("first", messages.get(Guard));
+        # the data stays in the client, as when the server grants no credit
+        call_function("dbg_http2_hold_stream_data", handle.getStreamId());
+        on_exit call_function("dbg_http2_release_stream_data");
+        # more than the client buffers, so that the next message waits
+        stream.write({"name": strmul("x", 2 * 1024 * 1024)});
+        Queue errors();
+        int tid = background sub () {
+            try {
+                stream.write({"name": "last"});
+                errors.push("sent");
+            } catch (hash<ExceptionInfo> ex) {
+                errors.push(ex.err);
+            }
+        }();
+        if (cancelled) {
+            assertTrue(call_function("dbg_cancel_in_cancellable_wait", tid, "test", Guard.durationMilliseconds()));
+        }
+        string err = cancelled ? "THREAD-CANCELLED" : "HTTP2-FLOW-CONTROL";
+        assertEq(err, errors.get(Guard));
+        call_function("dbg_http2_release_stream_data");
+        if (cancelled) {
+            assertThrows("GRPC-STREAM-ERROR", "THREAD-CANCELLED", \stream.write(), {"name": "other"});
+            assertThrows("GRPC-STREAM-ERROR", "THREAD-CANCELLED", \stream.writesDone());
+        }
+        hash<GrpcCallResult> result = stream.finish();
+        assertEq("HTTP-BODY-INCOMPLETE", substr(ends.get(Guard), -20));
+        assertEq(GRPC_STATUS_INTERNAL, result.status_code);
+        assertRegex("^" + err + ": ", result.status_message);
+        messages.clear();
+    }
+
+    #! the server sends its status, but keeps the stream open and takes no more data
+    answeredTest(string method) {
+        if (!Option::HAVE_LIBRARY_DEBUGGING) {
+            testSkip("the library is not built with debugging");
+        }
+        RawServer raw();
+        on_exit raw.close();
+        Queue events();
+        background sub () {
+            try {
+                raw.accept();
+                hash<auto> f;
+                do {
+                    f = raw.read();
+                } while (f.type != RawServer::FrameData);
+                # ":status: 200" is entry 8 of the static table
+                raw.send(RawServer::FrameHeaders, RawServer::FlagEndHeaders, f.stream_id,
+                    <88> + RawServer::field("content-type", "application/grpc"));
+                raw.send(RawServer::FrameHeaders, RawServer::FlagEndHeaders | RawServer::FlagEndStream, f.stream_id,
+                    RawServer::field("grpc-status", "8") + RawServer::field("grpc-message", "too much"));
+                raw.sync();
+                events.push("answered");
+                while (True) {
+                    f = raw.read();
+                    if (f.type == RawServer::FrameRstStream) {
+                        events.push("reset");
+                        break;
+                    }
+                    if (f.type == RawServer::FrameData && (f.flags & RawServer::FlagEndStream)) {
+                        events.push("ended");
+                        break;
+                    }
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                events.push(ex.err + ": " + ex.desc);
+            }
+        }();
+        HttpClientIo::HttpClientConnectionManager mgr = getManager(3s);
+        on_exit mgr.closeAll();
+        HttpClientIo::HttpClientStreamHandle handle;
+        GrpcClientStream stream = openLimited(mgr, raw.url, method, \handle);
+        assertEq("answered", events.get(Guard));
+        call_function("dbg_http2_hold_stream_data", handle.getStreamId());
+        on_exit call_function("dbg_http2_release_stream_data");
+        stream.write({"name": strmul("x", 2 * 1024 * 1024)});
+        assertThrows("HTTP2-FLOW-CONTROL", \stream.write(), {"name": "last"});
+        hash<GrpcCallResult> result = stream.finish();
+        assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, result.status_code);
+        assertEq("too much", result.status_message);
+        assertEq("reset", events.get(Guard));
+    }
+
+    #! starts an Arrow Flight call whose schema and first batch have been received by the server
+    private object openFlight(GrpcChannel channel, string method) {
+        ArrowFlightClient client(channel);
+        ArrowSchema flight_schema(({"name": "id", "type": "int64"},));
+        hash<auto> descriptor = ArrowFlightHelper::pathDescriptor("test");
+        object writer = method == "DoPut"
+            ? client.doPut(descriptor, flight_schema)
+            : client.doExchange(descriptor, flight_schema);
+        writer.write(({"id": 1},));
+        assertEq("schema", messages.get(Guard));
+        assertEq("batch", messages.get(Guard));
+        return writer;
+    }
+
+    private GrpcChannel getFlightChannel() {
+        return new GrpcChannel("http://localhost:" + flight_port);
+    }
+
+    flightTest(string method) {
+        GrpcChannel channel = getFlightChannel();
+        on_exit channel.shutdown();
+        object writer = openFlight(channel, method);
+        *string err;
+        try {
+            writer.write(5);
+        } catch (hash<ExceptionInfo> ex) {
+            err = ex.err;
+        }
+        assertRegex("^ARROW-", err);
+        hash<GrpcCallResult> result = writer.finish();
+        assertEq("1 HTTP-BODY-INCOMPLETE", ends.get(Guard));
+        assertEq(GRPC_STATUS_INTERNAL, result.status_code);
+        assertRegex("^" + err + ": ", result.status_message);
+    }
+
+    #! the caller decides that the request is complete
+    flightRecoverTest(string method) {
+        GrpcChannel channel = getFlightChannel();
+        on_exit channel.shutdown();
+        foreach bool replaced in (True, False) {
+            object writer = openFlight(channel, method);
+            try {
+                writer.write(5);
+                fail("the batch must be refused");
+            } catch (hash<ExceptionInfo> ex) {
+                assertRegex("^ARROW-", ex.err);
+            }
+            if (replaced) {
+                writer.write(({"id": 2},));
+                assertEq("batch", messages.get(Guard));
+            } else {
+                writer.writesDone();
+            }
+            assertEq(GRPC_STATUS_OK, writer.finish().status_code);
+            assertEq((replaced ? "2" : "1") + " complete", ends.get(Guard));
+        }
+    }
+
+    #! the call is not left open if no writer can be returned
+    flightDescriptorTest(string method) {
+        GrpcChannel channel = getFlightChannel();
+        on_exit channel.shutdown();
+        # the connection stays open: another call uses it
+        object writer = openFlight(channel, method);
+        ArrowFlightClient client(channel);
+        ArrowSchema flight_schema(({"name": "id", "type": "int64"},));
+        assertThrows("PROTOBUF-FIELD-ERROR", sub () {
+            if (method == "DoPut") {
+                client.doPut({"no_such_field": 1}, flight_schema);
+            } else {
+                client.doExchange({"no_such_field": 1}, flight_schema);
+            }
+        });
+        assertEq("0 HTTP-BODY-INCOMPLETE", ends.get(Guard));
+        assertEq(GRPC_STATUS_OK, writer.finish().status_code);
+        assertEq("1 complete", ends.get(Guard));
     }
 }

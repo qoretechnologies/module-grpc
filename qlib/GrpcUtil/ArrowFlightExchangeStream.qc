@@ -173,10 +173,20 @@ public class ArrowFlightExchangeStream {
     #! Write columnar data to the stream
     /** @param batch an ArrowRecordBatch, ColumnarResult, DataFrame, hash-of-lists, or row-list to write
         @param app_metadata optional application-specific metadata
+
+        @note if the batch cannot be converted or its message is not sent, and no other batch is sent and
+        @ref writesDone() is not called after that, @ref finish() cancels the call; see
+        @ref Grpc::GrpcClientStream::write() "GrpcClientStream::write()"
     */
     write(auto batch, *binary app_metadata) {
-        hash<auto> flight_data = ArrowFlightHelper::batchToFlightData(batch, app_metadata,
-            m_write_schema);
+        hash<auto> flight_data;
+        try {
+            flight_data = ArrowFlightHelper::batchToFlightData(batch, app_metadata, m_write_schema);
+        } catch (hash<ExceptionInfo> ex) {
+            # the stream does not see this message
+            m_stream.messageNotSent(ex);
+            rethrow;
+        }
         m_stream.write(flight_data);
     }
 
@@ -199,7 +209,10 @@ public class ArrowFlightExchangeStream {
     }
 
     #! Get the final call result
-    /** @return a @ref Qore::Grpc::GrpcCallResult with status information
+    /** Automatically calls writesDone() if not already called, and cancels the call if the last batch was not sent; see
+        @ref Grpc::GrpcClientStream::finish() "GrpcClientStream::finish()"
+
+        @return a @ref Qore::Grpc::GrpcCallResult with status information
     */
     hash<GrpcCallResult> finish() {
         return m_stream.finish();
