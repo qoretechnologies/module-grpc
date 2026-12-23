@@ -170,6 +170,7 @@ public class GrpcHelper {
             case "HTTPCLIENT-STATE-ERROR":
             case "HTTP2-STREAM-CLOSED":
             case "HTTP2-STREAM-RESET":
+            case "HTTP2-STREAM-REFUSED":
                 return True;
         }
         return False;

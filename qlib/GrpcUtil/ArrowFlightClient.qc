@@ -171,6 +171,9 @@ public class ArrowFlightClient {
     ArrowFlightStreamWriter doPut(hash<auto> descriptor, ArrowSchema schema,
             *hash<GrpcCallOptions> opts) {
         GrpcClientStream stream = m_client.clientStream("DoPut", opts);
+        on_error {
+            stream.cancel();
+        }
         return new ArrowFlightStreamWriter(stream, schema, descriptor);
     }
 
@@ -186,6 +189,9 @@ public class ArrowFlightClient {
     ArrowFlightExchangeStream doExchange(hash<auto> descriptor,
             *ArrowSchema write_schema, *hash<GrpcCallOptions> opts) {
         GrpcClientStream stream = m_client.bidiStream("DoExchange", opts);
+        on_error {
+            stream.cancel();
+        }
         return new ArrowFlightExchangeStream(stream, write_schema, descriptor);
     }
 

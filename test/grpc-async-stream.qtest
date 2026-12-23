@@ -199,6 +199,9 @@ class TestEnv {
             alongside the client's.  A test that measures thread cost has to know when they exist.
         */
         HandlerCounter bidi_handlers();
+
+        #! Counts SilentBidi handlers that have started
+        HandlerCounter silent_handlers();
     }
 
     constructor(ProtobufSchema schema) {
@@ -236,6 +239,7 @@ class TestEnv {
             });
 
         HandlerCounter bidi = bidi_handlers;
+        HandlerCounter silent = silent_handlers;
         server.registerHandler("AsyncTestService", "BidiStream",
             sub (GrpcServerStream stream, hash<string, string> metadata) {
                 bidi.next();
@@ -248,6 +252,7 @@ class TestEnv {
         # ended by a client-side deadline or a cancel
         server.registerHandler("AsyncTestService", "SilentBidi",
             sub (GrpcServerStream stream, hash<string, string> metadata) {
+                silent.next();
                 rel.waitForZero(120s);
             });
 
@@ -286,6 +291,13 @@ class TestEnv {
     */
     bool waitForBidiHandlers(int count, timeout to = 30s) {
         return bidi_handlers.waitFor(count, to);
+    }
+
+    #! Blocks until at least \a count SilentBidi handlers have started
+    /** @return True if enough handlers have started, False on timeout
+    */
+    bool waitForSilentHandlers(int count, timeout to = 30s) {
+        return silent_handlers.waitFor(count, to);
     }
 
     #! Shuts the server and channel down; safe to call more than once
@@ -914,6 +926,9 @@ public class GrpcAsyncStreamTest inherits QUnit::Test {
 
     testTransportError() {
         TestEnv env(schema);
+        # runs after stop(), which releases the handler that the shutdown waits for
+        Counter shutdown_done();
+        on_exit shutdown_done.waitForZero(60s);
         on_exit env.stop();
 
         StreamSink sink();
@@ -925,8 +940,15 @@ public class GrpcAsyncStreamTest inherits QUnit::Test {
         # event rather than leaving the stream hanging; the server goes down while
         # its handler is still parked: TestEnv::stop() releases the handler first,
         # and a handler that returns before the connection closes ends the call
-        # with OK trailers, which the client may receive before the close
-        env.server.shutdown();
+        # with OK trailers, which the client may receive before the close; the
+        # shutdown closes the connection and then waits for a handler that has
+        # started, so that it is made in another thread
+        assertTrue(env.waitForSilentHandlers(1));
+        shutdown_done.inc();
+        background sub () {
+            on_exit shutdown_done.dec();
+            env.server.shutdown();
+        }();
 
         assertTrue(sink.waitForTerminal(30s), "a dead peer must end the stream");
         assertFalse(stream.isActive());
@@ -965,7 +987,8 @@ public class GrpcAsyncStreamTest inherits QUnit::Test {
         on_exit env.stop();
 
         StreamSink sink();
-        GrpcAsyncClientStream stream = env.client.bidiStreamAsync("BidiStream",
+        # a handler that returns after the half-close could finish the call before the second write
+        GrpcAsyncClientStream stream = env.client.bidiStreamAsync("SilentBidi",
             NOTHING, sink.getOptions());
         stream.write({"name": "one", "id": 1});
         stream.writesDone();

@@ -129,6 +129,11 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
         addTestCase("write after the server finished the call", \testWriteAfterServerFinished());
         addTestCase("write on a stream that is no longer writable", \testWriteNotWritable());
         addTestCase("write rethrows other errors", \testWriteOtherError());
+        addTestCase("finish cancels the call after a failed send on an open stream", \testSendFailedOpen());
+        addTestCase("a message that was not sent is sent again", \testSendAgain());
+        addTestCase("no send can follow a send whose result is not known", \testSendUnknown());
+        addTestCase("finish returns what the server sent before the send failed", \testSendFailedAnswered());
+        addTestCase("finish cancels the call after a failed half-close on an open stream", \testCloseFailedOpen());
         addTestCase("finish reports the server status after a failed half-close", \testFinishServerStatus());
         addTestCase("finish maps a reset without a status", \testFinishResetStatus());
         addTestCase("finish maps a failed half-close without a status", \testFinishCloseErrorStatus());
@@ -164,11 +169,13 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
 
     testNotWritableErrors() {
         foreach string err in ("HTTPCLIENT-STREAM-CLOSED", "HTTPCLIENT-STATE-ERROR", "HTTP2-STREAM-CLOSED",
-                "HTTP2-STREAM-RESET") {
+                "HTTP2-STREAM-RESET", "HTTP2-STREAM-REFUSED") {
             assertTrue(GrpcHelper::isStreamNotWritableError(err), err);
         }
         assertFalse(GrpcHelper::isStreamNotWritableError("HTTP2-ERROR"));
         assertFalse(GrpcHelper::isStreamNotWritableError("SOCKET-SEND-ERROR"));
+        assertFalse(GrpcHelper::isStreamNotWritableError("HTTP2-FLOW-CONTROL"));
+        assertFalse(GrpcHelper::isStreamNotWritableError("THREAD-CANCELLED"));
     }
 
     testHttp2ErrorToStatus() {
@@ -258,7 +265,7 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
         on_exit channel.shutdown();
 
         foreach string err in ("HTTPCLIENT-STREAM-CLOSED", "HTTP2-STREAM-CLOSED", "HTTP2-STREAM-RESET",
-                "HTTPCLIENT-STATE-ERROR") {
+                "HTTP2-STREAM-REFUSED", "HTTPCLIENT-STATE-ERROR") {
             ScriptedStream scripted = getScriptedStream(channel);
             scripted.data_error = {"err": err, "desc": "closed"};
             scripted.reads = ({"end_stream": True},);
@@ -293,6 +300,128 @@ public class GrpcStreamErrorsTest inherits QUnit::Test {
         scripted.data_error = {"err": "SOCKET-SEND-ERROR", "desc": "broken"};
         GrpcClientStream stream(scripted, schema, "test.SimpleResponse", "test.SimpleRequest");
         assertThrows("SOCKET-SEND-ERROR", "broken", \stream.write(), ({"name": "x"},));
+    }
+
+    #! Returns a client stream over the scripted stream
+    private GrpcClientStream getClientStream(ScriptedStream scripted) {
+        return new GrpcClientStream(scripted, schema, "test.SimpleResponse", "test.SimpleRequest");
+    }
+
+    testSendFailedOpen() {
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        foreach string err in ("HTTP2-FLOW-CONTROL", "SOCKET-SEND-ERROR", "THREAD-CANCELLED") {
+            ScriptedStream scripted = getScriptedStream(channel);
+            scripted.data_error = {"err": err, "desc": "broken"};
+            GrpcClientStream stream = getClientStream(scripted);
+            assertThrows(err, "broken", \stream.write(), ({"name": "x"},));
+            assertFalse(scripted.cancelled, err);
+            hash<GrpcCallResult> result = stream.finish();
+            assertEq(GRPC_STATUS_INTERNAL, result.status_code, err);
+            assertEq(err + ": broken", result.status_message, err);
+            assertTrue(scripted.cancelled, err);
+            # the client's messages are not ended
+            assertEq((False,), (map $1.end_stream, scripted.sent), err);
+            # the result does not change
+            assertEq(result, stream.finish(), err);
+        }
+    }
+
+    testSendAgain() {
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        # the message is sent again, or the caller ends its messages without it
+        foreach bool again in (True, False) {
+            ScriptedStream scripted = getScriptedStream(channel);
+            scripted.data_error = {"err": "HTTP2-FLOW-CONTROL", "desc": "full"};
+            scripted.reads = ({"end_stream": True},);
+            GrpcClientStream stream = getClientStream(scripted);
+            assertThrows("HTTP2-FLOW-CONTROL", "full", \stream.write(), ({"name": "x"},));
+            remove scripted.data_error;
+            if (again) {
+                stream.write({"name": "x"});
+            } else {
+                stream.writesDone();
+            }
+            assertEq(GRPC_STATUS_OK, stream.finish().status_code);
+            assertFalse(scripted.cancelled);
+            assertEq(again ? (False, False, True) : (False, True), (map $1.end_stream, scripted.sent));
+        }
+    }
+
+    testSendUnknown() {
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        ScriptedStream scripted = getScriptedStream(channel);
+        scripted.data_error = {"err": "SOCKET-SEND-ERROR", "desc": "broken"};
+        GrpcClientStream stream = getClientStream(scripted);
+        assertThrows("SOCKET-SEND-ERROR", "broken", \stream.write(), ({"name": "x"},));
+        remove scripted.data_error;
+        string desc = "an earlier send failed \\(SOCKET-SEND-ERROR: broken\\); call finish\\(\\)";
+        assertThrows("GRPC-STREAM-ERROR", desc, \stream.write(), ({"name": "y"},));
+        assertThrows("GRPC-STREAM-ERROR", desc, \stream.writesDone());
+        assertEq(1, scripted.sent.size());
+        hash<GrpcCallResult> result = stream.finish();
+        assertEq(GRPC_STATUS_INTERNAL, result.status_code);
+        assertEq("SOCKET-SEND-ERROR: broken", result.status_message);
+        assertTrue(scripted.cancelled);
+        assertEq(1, scripted.sent.size());
+    }
+
+    testSendFailedAnswered() {
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        binary answer = GrpcHelper::frameMessage(schema.encode("test.SimpleResponse", {"message": "answer"}));
+        foreach string err in ("HTTP2-FLOW-CONTROL", "SOCKET-SEND-ERROR") {
+            # a message and the status of the server
+            foreach string status in ("8", "0") {
+                ScriptedStream scripted = getScriptedStream(channel);
+                scripted.data_error = {"err": err, "desc": "broken"};
+                scripted.reads = (answer, {"end_stream": True});
+                scripted.resp = {"status_code": 200, "headers": {"content-type": "application/grpc"},
+                    "trailers": {"grpc-status": status, "grpc-message": "from the server"}};
+                GrpcClientStream stream = getClientStream(scripted);
+                assertThrows(err, "broken", \stream.write(), ({"name": "x"},));
+                hash<GrpcCallResult> result = stream.finish();
+                assertEq(status.toInt(), result.status_code, err);
+                assertEq("from the server", result.status_message, err);
+                assertEq("answer", result.body.message, err);
+                assertTrue(scripted.cancelled, err);
+                assertEq((False,), (map $1.end_stream, scripted.sent), err);
+            }
+
+            # only a message: the server has not finished the call
+            ScriptedStream scripted = getScriptedStream(channel);
+            scripted.data_error = {"err": err, "desc": "broken"};
+            scripted.reads = (answer,);
+            GrpcClientStream stream = getClientStream(scripted);
+            assertThrows(err, "broken", \stream.write(), ({"name": "x"},));
+            hash<GrpcCallResult> result = stream.finish();
+            assertEq(GRPC_STATUS_INTERNAL, result.status_code, err);
+            assertEq(err + ": broken", result.status_message, err);
+            assertEq("answer", result.body.message, err);
+            assertTrue(scripted.cancelled, err);
+        }
+    }
+
+    testCloseFailedOpen() {
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        # the half-close is made by finish() or by the caller
+        foreach bool auto_close in (True, False) {
+            ScriptedStream scripted = getScriptedStream(channel);
+            scripted.close_error = {"err": "SOCKET-SEND-ERROR", "desc": "broken"};
+            GrpcClientStream stream = getClientStream(scripted);
+            stream.write({"name": "x"});
+            if (!auto_close) {
+                assertThrows("SOCKET-SEND-ERROR", "broken", \stream.writesDone());
+            }
+            # finish() does not wait for an answer to a request whose end the server may never get
+            hash<GrpcCallResult> result = stream.finish();
+            assertEq(GRPC_STATUS_INTERNAL, result.status_code);
+            assertEq("SOCKET-SEND-ERROR: broken", result.status_message);
+            assertTrue(scripted.cancelled);
+        }
     }
 
     testFinishServerStatus() {

@@ -234,14 +234,25 @@ public class GrpcMethodDataProvider inherits AbstractDataProvider {
         return results;
     }
 
-    #! Makes a client-streaming call
-    private hash<auto> doClientStreamingCall(GrpcClient client, auto req,
-            *hash<GrpcCallOptions> call_opts) {
-        GrpcClientStream stream = client.clientStream(method_info.name, call_opts);
+    #! Sends all messages of a request and ends them; the call is cancelled if one cannot be sent
+    /** The server must neither take the messages sent until then as the complete request nor wait for more
+        (qoretechnologies/qore#9738)
+    */
+    private static sendMessages(GrpcClientStream stream, auto req) {
+        on_error {
+            stream.cancel();
+        }
         if (req.messages) {
             map stream.write($1), req.messages;
         }
         stream.writesDone();
+    }
+
+    #! Makes a client-streaming call
+    private hash<auto> doClientStreamingCall(GrpcClient client, auto req,
+            *hash<GrpcCallOptions> call_opts) {
+        GrpcClientStream stream = client.clientStream(method_info.name, call_opts);
+        sendMessages(stream, req);
         hash<GrpcCallResult> result = stream.finish();
         if (result.status_code != GRPC_STATUS_OK) {
             throw "GRPC-ERROR", result.status_message, {
@@ -255,11 +266,7 @@ public class GrpcMethodDataProvider inherits AbstractDataProvider {
     private list<hash<auto>> doBidiStreamingCall(GrpcClient client, auto req,
             *hash<GrpcCallOptions> call_opts) {
         GrpcClientStream stream = client.bidiStream(method_info.name, call_opts);
-        # Send all messages
-        if (req.messages) {
-            map stream.write($1), req.messages;
-        }
-        stream.writesDone();
+        sendMessages(stream, req);
         # Read all responses
         list<hash<auto>> results = ();
         while (*hash<auto> msg = stream.read()) {
