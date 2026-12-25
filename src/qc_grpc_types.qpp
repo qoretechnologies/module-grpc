@@ -290,6 +290,19 @@ hashdecl Qore::Grpc::GrpcServerOptions {
     */
     *int max_request_memory;
 
+    //! The maximum time in milliseconds for a request to arrive; <= 0 means no limit
+    /** This is for unary and server-streaming calls, whose request is read completely before the handler is called.
+        The default is 120,000 (two minutes, and ten for an ArrowFlightServer), measured from the time when the server
+        begins to read the request.  A call whose request is not complete then, or at the deadline of the call, or
+        whose client sends no data for 30 seconds, fails with \c DEADLINE_EXCEEDED.
+
+        The messages of a client-streaming or bidirectional call are read one at a time by its handler, which gives the
+        time for each; these reads end at the deadline of the call as well.
+
+        @since %grpc 1.0.1
+    */
+    *int max_request_time;
+
     //! Code that is called for each call before its request messages are decoded, to authorize the call
     /** The code is called with two arguments: the path of the method as a string (ex:
         \c "/package.Service/Method") and the metadata of the call as \c hash<string,string>.  The path is that of the

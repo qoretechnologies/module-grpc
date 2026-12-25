@@ -105,6 +105,9 @@ public class GrpcServerStream {
 
         #! The memory of the call, if the server sets it
         *GrpcCallMemory m_memory;
+
+        #! The deadline of the call, if the server sets it
+        *date m_deadline;
     }
 
     #! Create a server stream backed by an async HTTP/2 stream handle
@@ -176,9 +179,10 @@ public class GrpcServerStream {
     }
 
     #! Sets the limits of the server for the received messages (module-internal)
-    setLimits(GrpcMessageDecoder decoder, GrpcCallMemory memory) {
+    setLimits(GrpcMessageDecoder decoder, GrpcCallMemory memory, *date deadline) {
         m_decoder = decoder;
         m_memory = memory;
+        m_deadline = deadline;
     }
 
     #! Constructor for proxy/remote stream implementations
@@ -210,6 +214,9 @@ public class GrpcServerStream {
         the server has no memory for it; the rest of the request is discarded
         @throw GRPC-INVALID-ARGUMENT a received message is not valid; the rest of the request is discarded
         @throw GRPC-UNIMPLEMENTED a received message is compressed; the rest of the request is discarded
+        @throw GRPC-DEADLINE-EXCEEDED the deadline of the call has passed; the rest of the request is discarded, also
+        messages that arrived but were not read yet, except those in the data that was already taken for an earlier
+        message
 
         @note an exception raised by this method that the handler does not catch is returned to the client as
         the call's status; the first two exceptions above as \c RESOURCE_EXHAUSTED
@@ -226,7 +233,12 @@ public class GrpcServerStream {
         if (!timeout) {
             timeout = 30s;
         }
-        date deadline = now_us() + milliseconds(timeout);
+        date end = now_us() + milliseconds(timeout);
+        # the client no longer waits for the call after its deadline
+        bool ends_call = m_deadline && m_deadline <= end;
+        if (ends_call) {
+            end = m_deadline;
+        }
 
         # the handler is done with the previous message
         if (m_memory) {
@@ -245,8 +257,13 @@ public class GrpcServerStream {
                 # drained + sentinel already seen — nothing more coming
                 return NOTHING;
             }
-            int remaining_ms = (deadline - now_us()).durationMilliseconds();
+            # rounded up, so that no read ends before the deadline of the call
+            int remaining_ms = ((end - now_us()).durationMicroseconds() + 999) / 1000;
             if (remaining_ms <= 0) {
+                if (ends_call) {
+                    endReads("GRPC-DEADLINE-EXCEEDED", "deadline exceeded");
+                    throw "GRPC-DEADLINE-EXCEEDED", "deadline exceeded";
+                }
                 return NOTHING;  # timeout waiting for next chunk
             }
             try {
@@ -256,7 +273,7 @@ public class GrpcServerStream {
                         try {
                             m_memory.set(m_read_buf.size() + v.size());
                         } catch (hash<ExceptionInfo> ex) {
-                            endReads(ex);
+                            endReads(ex.err, ex.desc);
                             rethrow;
                         }
                     }
@@ -282,7 +299,7 @@ public class GrpcServerStream {
                 }
             } catch (hash<ExceptionInfo> ex) {
                 if (ex.err == "QUEUE-TIMEOUT") {
-                    return NOTHING;
+                    continue;
                 }
                 rethrow;
             }
@@ -338,7 +355,7 @@ public class GrpcServerStream {
                 ? m_decoder.decode(msg_data, m_memory, m_read_buf.size())
                 : m_schema.decode(m_input_type, msg_data);
         } catch (hash<ExceptionInfo> ex) {
-            endReads(ex);
+            endReads(ex.err, ex.desc);
             rethrow;
         }
     }
@@ -346,8 +363,8 @@ public class GrpcServerStream {
     #! Ends the read side of the stream after an error
     /** The I/O thread discards the rest of the request instead of queuing it
     */
-    private endReads(hash<ExceptionInfo> ex) {
-        m_async_inbound_queue.setError(ex.err, ex.desc);
+    private endReads(string err, string desc) {
+        m_async_inbound_queue.setError(err, desc);
         m_async_reads_done = True;
         m_read_buf.clear();
     }

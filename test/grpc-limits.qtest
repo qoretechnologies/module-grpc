@@ -69,6 +69,11 @@ class TestLimitServer inherits Grpc::GrpcServer {
     constructor(ProtobufSchema schema, *hash<GrpcServerOptions> opts) : GrpcServer(schema, opts) {
     }
 
+    #! Returns the maximum time for a request of any server in milliseconds
+    static int getRequestTime(GrpcServer server) {
+        return server.m_max_request_time;
+    }
+
     destructor() {
         if (deleted) {
             deleted.push(True);
@@ -77,6 +82,11 @@ class TestLimitServer inherits Grpc::GrpcServer {
 
     binary testExtractBody(hash<HttpServerAsyncIo::HttpConnectionInfo> info) {
         return extractBody(info);
+    }
+
+    #! Reads a body with the given deadline of the call
+    binary testExtractBody(hash<HttpServerAsyncIo::HttpConnectionInfo> info, date deadline) {
+        return extractBody(info, NOTHING, NOTHING, deadline);
     }
 
     #! Returns the number of calls counted and the memory in use when no more than the given number of calls is left
@@ -150,6 +160,9 @@ public class GrpcLimitsTest inherits QUnit::Test {
         addTestCase("server: descriptors with nested types", \testDescriptorDepth());
         addTestCase("server: memory of all calls", \testServerMemoryLimit());
         addTestCase("server: memory of decoded values", \testServerMemoryOfValues());
+        addTestCase("server: requests that arrive slowly", \testServerSlowRequests());
+        addTestCase("server: time of a request body", \testServerRequestTime());
+        addTestCase("server: deadline of a stream", \testServerStreamDeadline());
         addTestCase("server: queue and count of a call", \testServerInboundQueue());
         addTestCase("server: Flight message size limit", \testFlightMessageLimit());
         addTestCase("server: authorize", \testServerAuthorize());
@@ -395,6 +408,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
             "max_message_values": 0,
             "max_concurrent_calls": 0,
             "max_request_memory": 0,
+            "max_request_time": 0,
         });
         server.registerHandler("TestService", "UnaryCall",
             hash<auto> sub(hash<auto> request, hash<string, string> metadata) {
@@ -478,6 +492,11 @@ service Limits {
         assertRegex("received a message of 4194305 bytes, larger than", result.status_message);
 
         assertEq(64 * 1024 * 1024, ArrowFlightServer::DefaultMaxFlightMessageSize);
+        assertEq(600000, ArrowFlightServer::DefaultMaxFlightRequestTime);
+        assertEq(600000, TestLimitServer::getRequestTime((new ArrowFlightServer()).getGrpcServer()));
+        assertEq(1000, TestLimitServer::getRequestTime((new ArrowFlightServer(<GrpcServerOptions>{
+            "max_request_time": 1000,
+        })).getGrpcServer()));
     }
 
     testServerValueLimit() {
@@ -1102,6 +1121,223 @@ service Limits { rpc Call (Shape) returns (Record); }
         assertEq(GRPC_STATUS_OK, result.status_code, result.status_message);
         assertEq((0, 0), server.testUsage());
         assertTrue(exists kept);
+    }
+
+    #! Sends the data in parts until it is complete or the server ends the call; returns the gRPC status
+    private int sendSlowly(GrpcChannel channel, string method, list<binary> parts, *string timeout) {
+        string path = "/test.TestService/" + method;
+        HttpClientIo::HttpClientStreamHandle stream = channel.acquireStream();
+        stream.startStreaming("POST", path, GrpcHelper::buildRequestHeaders(path)
+            + (timeout ? {"grpc-timeout": timeout} : {}), True);
+        Counter done(1);
+        background sub () {
+            on_exit done.dec();
+            try {
+                for (int i = 0; i < parts.size(); ++i) {
+                    stream.sendData(parts[i], i == parts.size() - 1);
+                    usleep(20ms);
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                # the server has ended the call
+            }
+        }();
+        on_exit done.waitForZero();
+        while (True) {
+            auto data = stream.readData(30s);
+            if (!exists data) {
+                throw "TEST-ERROR", sprintf("no response to %y", path);
+            }
+            if (data.typeCode() == NT_HASH) {
+                if (data.error) {
+                    throw "TEST-ERROR", sprintf("stream error: %y", data.error);
+                }
+                if (data.end_stream) {
+                    break;
+                }
+            }
+        }
+        return GrpcHelper::parseCallStatus(stream.getResponse()).status_code;
+    }
+
+    testServerSlowRequests() {
+        ProtobufSchema schema = getSchema();
+        binary request = frameRequest(schema, "slow");
+        # one byte at a time, and never complete
+        list<binary> bytes = map <78>, xrange(0, 1500);
+        list<binary> endless = (<0000100000>,) + bytes;
+        list<binary> in_time = map request.substr($1, 1), xrange(0, request.size());
+
+        code<hash<auto>(hash<GrpcServerOptions>)> start = hash<auto> sub (hash<GrpcServerOptions> opts) {
+            opts.max_concurrent_calls = 1;
+            TestLimitServer server(schema, opts);
+            server.registerHandler("TestService", "UnaryCall",
+                hash<auto> sub (hash<auto> request, hash<string, string> metadata) {
+                    return {"message": request.name};
+                });
+            server.registerHandler("TestService", "ServerStream",
+                sub (hash<auto> request, GrpcServerStream stream, hash<string, string> metadata) {
+                    stream.write({"message": request.name});
+                });
+            return {"server": server, "channel": new GrpcChannel("http://127.0.0.1:" + startServer(server))};
+        };
+
+        foreach hash<auto> i in ((
+            {"opts": {"max_request_time": 5000}},
+            {"opts": {"max_request_time": 0}, "timeout": "300m"},
+            {"opts": {"max_request_time": 60000}, "timeout": "300m"},
+            {"opts": {"max_request_time": MAXINT}, "timeout": "300m"},
+            {"opts": {"max_request_time": -1}, "timeout": "300m"},
+            {"opts": {"max_request_time": 5000}, "timeout": "60S"},
+            # a timeout of less than a millisecond is a deadline
+            {"opts": {"max_request_time": 60000}, "timeout": "0m"},
+            {"opts": {"max_request_time": 60000}, "timeout": "500u"},
+            {"opts": {"max_request_time": 60000}, "timeout": "1n"},
+        )) {
+            hash<auto> h = start(cast<hash<GrpcServerOptions>>(i.opts));
+            on_exit {
+                h.channel.shutdown();
+                h.server.shutdown();
+            }
+            foreach string method in (("UnaryCall", "ServerStream")) {
+                string label = sprintf("%s %y", method, i);
+                date start_time = now_us();
+                assertEq(GRPC_STATUS_DEADLINE_EXCEEDED, sendSlowly(h.channel, method, endless, i.timeout),
+                    label);
+                assertLt(25, (now_us() - start_time).durationSeconds(), label);
+                # the place is free again, and only once
+                assertEq((0, 0), h.server.testUsage(), label);
+                # a client that sends only its headers
+                assertEq(GRPC_STATUS_DEADLINE_EXCEEDED, sendSlowly(h.channel, method, (), i.timeout), label);
+                assertEq((0, 0), h.server.testUsage(), label);
+                assertEq(GRPC_STATUS_OK, (new GrpcClient(h.channel, schema, "TestService"))
+                    .call("UnaryCall", {"name": "x"}).status_code, label);
+                assertEq((0, 0), h.server.testUsage(), label);
+            }
+        }
+
+        # slow, but in time
+        hash<auto> h = start(<GrpcServerOptions>{});
+        on_exit {
+            h.channel.shutdown();
+            h.server.shutdown();
+        }
+        foreach string method in (("UnaryCall", "ServerStream")) {
+            foreach *string timeout in ((NOTHING, "60S", "99999999999H", "9000000000000H", "abcS")) {
+                assertEq(GRPC_STATUS_OK, sendSlowly(h.channel, method, in_time, timeout),
+                    method + " " + (timeout ?? ""));
+                assertEq((0, 0), h.server.testUsage());
+            }
+        }
+    }
+
+    testServerRequestTime() {
+        assertEq(120000, GrpcServer::DefaultMaxRequestTime);
+        ProtobufSchema schema = getSchema();
+        binary body = frameRequest(schema, "x");
+        # the queue of the request, which the server ends
+        Queue rest();
+        hash<HttpServerAsyncIo::HttpConnectionInfo> info = makeConnectionInfo(sub (Queue q) {
+            q.push(body.substr(0, 3));
+            rest.push(q);
+        });
+        TestLimitServer server(schema, <GrpcServerOptions>{"max_request_time": 1000});
+        assertThrows("GRPC-DEADLINE-EXCEEDED", "did not arrive in time", \server.testExtractBody(), (info,));
+        assertThrows("GRPC-DEADLINE-EXCEEDED", \rest.get(30s).push(), (<00>, 1s));
+
+        # the deadline of the call has passed when the body is read
+        info = makeConnectionInfo(sub (Queue q) {});
+        TestLimitServer no_limit(schema, <GrpcServerOptions>{"max_request_time": 0});
+        assertThrows("GRPC-DEADLINE-EXCEEDED", \no_limit.testExtractBody(), (info, now_us() - 1s));
+        assertThrows("GRPC-DEADLINE-EXCEEDED", \no_limit.testExtractBody(), (info, now_us() + 50ms));
+        # 30 seconds without data
+        assertEq(30000, GrpcServer::MaxRequestDataWait);
+        assertThrows("GRPC-DEADLINE-EXCEEDED", "did not arrive in time", \no_limit.testExtractBody(), (info,));
+
+        # a complete body
+        info = makeConnectionInfo(sub (Queue q) {
+            q.push(body);
+            q.push(NOTHING);
+        });
+        TestLimitServer longest(schema, <GrpcServerOptions>{"max_request_time": MAXINT});
+        assertEq(body, longest.testExtractBody(info, now_us() + 60s));
+        assertEq(body, longest.testExtractBody(info));
+        assertEq(body, no_limit.testExtractBody(info));
+        # an error of the queue is not a timeout
+        info = makeConnectionInfo(sub (Queue q) { q.setError("OTHER-ERROR", "other"); });
+        assertThrows("OTHER-ERROR", "other", \no_limit.testExtractBody(), (info,));
+    }
+
+    testServerStreamDeadline() {
+        ProtobufSchema schema = getSchema();
+        TestLimitServer server(schema, <GrpcServerOptions>{"max_concurrent_calls": 1});
+        Queue errors();
+        Queue first();
+        # if the handler returns normally after the error
+        bool swallow = False;
+        code<nothing(GrpcServerStream)> read_all = nothing sub (GrpcServerStream stream) {
+            try {
+                {
+                    bool complete = False;
+                    on_exit first.push(complete);
+                    # the timeout of a read that ends before the deadline of the call
+                    complete = exists stream.read(10ms);
+                }
+                while (stream.read(30s)) {
+                }
+                errors.push("end");
+            } catch (hash<ExceptionInfo> ex) {
+                errors.push(ex.err);
+                # the rest is discarded
+                errors.push(stream.readsDone() && !exists stream.read(1s));
+                if (!swallow) {
+                    rethrow;
+                }
+            }
+        };
+        server.registerHandler("TestService", "BidiStream",
+            sub (GrpcServerStream stream, hash<string, string> metadata) { read_all(stream); });
+        server.registerHandler("TestService", "ClientStream",
+            hash<auto> sub (GrpcServerStream stream, hash<string, string> metadata) {
+                read_all(stream);
+                return {"message": "ok"};
+            });
+        int port = startServer(server);
+        on_exit server.shutdown();
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+
+        binary message = frameRequest(schema, "x");
+        list<binary> messages = map message, xrange(0, 1500);
+        list<binary> incomplete = (<0000100000>,) + (map <78>, xrange(0, 1500));
+        foreach string method in (("BidiStream", "ClientStream")) {
+            # complete messages, one after the other, and a message that is never complete
+            foreach hash<auto> i in ((
+                {"parts": messages, "timeout": "300m", "swallow": False},
+                {"parts": incomplete, "timeout": "300m", "swallow": False},
+                {"parts": messages, "timeout": "300m", "swallow": True},
+                {"parts": messages, "timeout": "500u", "swallow": False},
+                {"parts": (), "timeout": "300m", "swallow": True},
+            )) {
+                string label = sprintf("%s: %d parts, %y", method, i.parts.size(), i - "parts");
+                swallow = i.swallow;
+                date start_time = now_us();
+                assertEq(GRPC_STATUS_DEADLINE_EXCEEDED, sendSlowly(channel, method, i.parts, i.timeout), label);
+                assertLt(25, (now_us() - start_time).durationSeconds(), label);
+                bool complete = first.get(30s);
+                if (i.parts != messages) {
+                    assertFalse(complete, label);
+                }
+                assertEq("GRPC-DEADLINE-EXCEEDED", errors.get(30s), label);
+                assertTrue(errors.get(30s), label);
+                assertEq((0, 0), server.testUsage(), label);
+            }
+            swallow = False;
+            # in time
+            assertEq(GRPC_STATUS_OK, sendSlowly(channel, method, (message, message), "60S"), method);
+            assertEq("end", errors.get(30s), method);
+            first.get(30s);
+            assertEq((0, 0), server.testUsage(), method);
+        }
     }
 
     testServerInboundQueue() {

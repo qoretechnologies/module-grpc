@@ -27,7 +27,8 @@
 %requires protobuf
 %requires grpc >= 1.0.1
 %requires AsyncSocketIo
-%requires HttpServerAsyncIo
+# earlier versions may not call prepareHttpRequest(), which counts the calls
+%requires HttpServerAsyncIo >= 1.1
 %requires(reexport) GrpcUtil >= 1.2
 
 module GrpcServerUtil {
@@ -169,6 +170,11 @@ GrpcChannel channel("https://localhost:" + port);
     - request messages are also limited in their number of values and nesting, and calls in their number and in the
       memory of their requests; the server options \c max_message_values, \c max_concurrent_calls and
       \c max_request_memory set the limits
+    - the request of a unary or server-streaming call must arrive before the deadline of the call and in the time of
+      the \c max_request_time server option (default two minutes); a request that stops arriving fails with
+      \c DEADLINE_EXCEEDED instead of \c INTERNAL
+    - @ref Grpc::GrpcServerStream::read() "GrpcServerStream::read()" raises \c GRPC-DEADLINE-EXCEEDED at the deadline
+      of the call; before, it returned @ref nothing at the end of its own timeout
     - the \c authorize server option authorizes calls before their messages are decoded
     - request messages that are compressed or not valid fail with \c UNIMPLEMENTED and \c INVALID_ARGUMENT
 

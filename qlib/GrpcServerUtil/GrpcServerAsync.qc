@@ -95,6 +95,9 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         #! The memory of the requests of all calls
         GrpcServerMemory m_memory;
 
+        #! The maximum time in milliseconds for a request to arrive; <= 0 means no limit
+        int m_max_request_time;
+
         #! The decoders of the request messages: key = message type
         hash<string, GrpcMessageDecoder> m_decoders;
 
@@ -115,6 +118,19 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
 
         #! The default maximum memory of the requests of all calls in bytes (1 GiB)
         const DefaultMaxRequestMemory = 1024 * 1024 * 1024;
+
+        #! The default maximum time in milliseconds for the request of a unary or server-streaming call to arrive
+        /** A message of the default maximum size arrives in this time with 35 KB/s */
+        const DefaultMaxRequestTime = 120000;
+
+        #! The longest timeout of a call in milliseconds (99999999 hours, the longest one that gRPC allows)
+        const LongestCallTimeout = 99999999 * 3600000;
+
+        #! The longest time that \c max_request_time can give, in milliseconds (24 days); a larger value means this
+        const LongestRequestTime = 0x7fffffff;
+
+        #! The maximum time in milliseconds between two parts of such a request
+        const MaxRequestDataWait = 30000;
     }
 
     #! Create an async gRPC server
@@ -126,6 +142,7 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         m_max_message_size = opts.max_message_size ?? DefaultMaxMessageSize;
         m_max_calls = opts.max_concurrent_calls ?? DefaultMaxConcurrentCalls;
         m_memory = new GrpcServerMemory(opts.max_request_memory ?? DefaultMaxRequestMemory);
+        m_max_request_time = min(opts.max_request_time ?? DefaultMaxRequestTime, LongestRequestTime);
 
         if (opts.enable_reflection) {
             GrpcReflectionService reflection(schema);
@@ -405,7 +422,8 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
             handleBidiStreamLive(sock, stream_id, handler, method_info,
                 metadata, deadline, io_wake, inbound ?? prebufferedQueue(info.header_info.body), decoder, memory);
         } else if (method_info.server_streaming) {
-            *hash<auto> request = readRequestOrSendError(info, sock, stream_id, io_wake, inbound, decoder, memory);
+            *hash<auto> request = readRequestOrSendError(info, sock, stream_id, io_wake, inbound, decoder, memory,
+                deadline);
             if (!exists request) {
                 return grpcResponseInfo();
             }
@@ -419,7 +437,8 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
             handleClientStreamLive(sock, stream_id, handler, method_info,
                 metadata, deadline, io_wake, inbound ?? prebufferedQueue(info.header_info.body), decoder, memory);
         } else {
-            *hash<auto> request = readRequestOrSendError(info, sock, stream_id, io_wake, inbound, decoder, memory);
+            *hash<auto> request = readRequestOrSendError(info, sock, stream_id, io_wake, inbound, decoder, memory,
+                deadline);
             if (!exists request) {
                 return grpcResponseInfo();
             }
@@ -501,7 +520,8 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         }
         *int timeout_ms = GrpcHelper::parseTimeout(metadata."grpc-timeout");
         remove metadata."grpc-timeout";
-        return timeout_ms ? now_us() + milliseconds(timeout_ms) : NOTHING;
+        # a timeout of less than a millisecond is a deadline that has passed, not a call without a deadline
+        return exists timeout_ms ? now_us() + milliseconds(min(timeout_ms, LongestCallTimeout)) : NOTHING;
     }
 
     #! Split <tt>/&lt;full_service&gt;/&lt;method&gt;</tt> and resolve to a handler+method_info pair
@@ -572,9 +592,10 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         message over a limit is answered with \c RESOURCE_EXHAUSTED
     */
     private *hash<auto> readRequestOrSendError(hash<HttpConnectionInfo> info, Socket sock, int stream_id,
-            *code<nothing()> io_wake, *Queue inbound, GrpcMessageDecoder decoder, GrpcCallMemory memory) {
+            *code<nothing()> io_wake, *Queue inbound, GrpcMessageDecoder decoder, GrpcCallMemory memory,
+            *date deadline) {
         try {
-            binary body = extractBody(info, inbound, memory);
+            binary body = extractBody(info, inbound, memory, deadline);
             if (!body) {
                 return {};
             }
@@ -607,13 +628,17 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         @param info the request
         @param inbound the queue that is registered for the data of the request; if it is missing, one is registered
         @param memory the memory of the call, set to the size of the body as it is read
+        @param deadline the deadline of the call, if it has one
 
         @throw HTTP-BODY-TOO-LARGE the body exceeded the request body size limit of the HTTP/2 listener
         @throw GRPC-RESOURCE-EXHAUSTED the body exceeds the \c max_request_body_size server option, or its message
         exceeds the \c max_message_size server option, or the server has no memory for it
         @throw GRPC-INVALID-ARGUMENT there is more data than one message
+        @throw GRPC-DEADLINE-EXCEEDED the body is not complete at the deadline of the call or after the time of the
+        \c max_request_time server option, or no data arrived for @ref MaxRequestDataWait
     */
-    private binary extractBody(hash<HttpConnectionInfo> info, *Queue inbound, *GrpcCallMemory memory) {
+    private binary extractBody(hash<HttpConnectionInfo> info, *Queue inbound, *GrpcCallMemory memory,
+            *date deadline) {
         *auto body = info.header_info.body;
         if (exists body && body) {
             binary bin = body.typeCode() == NT_BINARY ? body : binary(body);
@@ -636,12 +661,19 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
             # Should not happen for body_streaming dispatches, but be defensive
             throw "GRPC-SERVER-ERROR",
                 "body_streaming dispatch missing register_body_queue closure "
-                "(HttpServerAsyncIo >= 1.0 required)";
+                "(HttpServerAsyncIo >= 1.1 required)";
+        }
+
+        if (m_max_request_time > 0) {
+            date end = now_us() + milliseconds(m_max_request_time);
+            if (!deadline || end < deadline) {
+                deadline = end;
+            }
         }
 
         binary out = binary();
         while (True) {
-            auto v = body_queue.get(30s);
+            auto v = getRequestData(body_queue, deadline);
             if (v instanceof binary) {
                 try {
                     if (memory) {
@@ -665,6 +697,30 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
             break;
         }
         return out;
+    }
+
+    #! Returns the next part of a request body, or @ref nothing at its end
+    /** @throw GRPC-DEADLINE-EXCEEDED the part did not arrive in time; the I/O thread discards the rest of the body
+    */
+    private auto getRequestData(Queue body_queue, *date deadline) {
+        int wait_ms = MaxRequestDataWait;
+        if (deadline) {
+            # rounded up, so that the wait does not end before the deadline
+            wait_ms = min(wait_ms, ((deadline - now_us()).durationMicroseconds() + 999) / 1000);
+        }
+        try {
+            # a queue does not wait with a time of 0, but forever
+            if (wait_ms > 0) {
+                return body_queue.get(milliseconds(wait_ms));
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err != "QUEUE-TIMEOUT") {
+                rethrow;
+            }
+        }
+        string desc = "the request did not arrive in time";
+        body_queue.setError("GRPC-DEADLINE-EXCEEDED", desc);
+        throw "GRPC-DEADLINE-EXCEEDED", desc;
     }
 
     #! Checks a request body read so far against the size limits of the server
@@ -771,7 +827,7 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         GrpcServerStream stream(async_stream, inbound, m_schema,
             method_info.input_type, method_info.output_type, metadata,
             m_max_message_size);
-        stream.setLimits(decoder, memory);
+        stream.setLimits(decoder, memory, deadline);
 
         hash<auto> response_body;
         try {
@@ -824,7 +880,7 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         GrpcServerStream stream(async_stream, inbound, m_schema,
             method_info.input_type, method_info.output_type, metadata,
             m_max_message_size);
-        stream.setLimits(decoder, memory);
+        stream.setLimits(decoder, memory, deadline);
 
         int status_code = GRPC_STATUS_OK;
         string status_message = "OK";

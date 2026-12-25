@@ -288,6 +288,9 @@ printf("Fields: %y\n", keys msg_schema.fields);
 
     @section grpcutil_v1_2 GrpcUtil Module Version 1.2
     - added @ref Grpc::GrpcFrameBuffer::nextCompressed() "GrpcFrameBuffer::nextCompressed()"
+    - @ref Grpc::GrpcHelper::parseTimeout() "GrpcHelper::parseTimeout()" returns @ref nothing for a number that has
+      other characters than digits, and @ref Grpc::GrpcHelper::formatTimeout() "GrpcHelper::formatTimeout()" gives 0
+      for a negative timeout
 
     @section grpcutil_v1_1 GrpcUtil Module Version 1.1
     - @ref Grpc::GrpcClientStream::finish() "GrpcClientStream::finish()" cancels the call and returns the error if the
