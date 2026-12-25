@@ -30,7 +30,7 @@
 %requires AsyncSocketIo
 
 module GrpcUtil {
-    version = "1.1";
+    version = "1.2";
     desc = "Qore gRPC protocol module";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-grpc";
@@ -285,6 +285,9 @@ printf("Fields: %y\n", keys msg_schema.fields);
 */
 
 /** @page grpcutilreleasenotes GrpcUtil Release Notes
+
+    @section grpcutil_v1_2 GrpcUtil Module Version 1.2
+    - added @ref Grpc::GrpcFrameBuffer::nextCompressed() "GrpcFrameBuffer::nextCompressed()"
 
     @section grpcutil_v1_1 GrpcUtil Module Version 1.1
     - @ref Grpc::GrpcClientStream::finish() "GrpcClientStream::finish()" cancels the call and returns the error if the

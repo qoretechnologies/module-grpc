@@ -80,9 +80,41 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         */
         *GrpcReflectionService m_reflection;
 
+        #! The maximum size of a request message; <= 0 means no limit
+        int m_max_message_size;
+
+        #! The maximum number of calls at the same time; <= 0 means no limit
+        int m_max_calls;
+
+        #! The number of calls that are waiting for a handler thread or running
+        int m_calls = 0;
+
+        #! Protects \c m_calls
+        Mutex m_call_lck();
+
+        #! The memory of the requests of all calls
+        GrpcServerMemory m_memory;
+
+        #! The decoders of the request messages: key = message type
+        hash<string, GrpcMessageDecoder> m_decoders;
+
         #! Counter used by @ref wait() for deterministic shutdown wakeup
         /** Incremented to 1 in start(), decremented to 0 in shutdown() */
         Counter m_lifecycle(0);
+    }
+
+    public {
+        #! The default maximum size of a request message in bytes (4 MiB)
+        const DefaultMaxMessageSize = 4 * 1024 * 1024;
+
+        #! The default maximum number of values of a request message
+        const DefaultMaxMessageValues = 1000000;
+
+        #! The default maximum number of calls at the same time
+        const DefaultMaxConcurrentCalls = 1000;
+
+        #! The default maximum memory of the requests of all calls in bytes (1 GiB)
+        const DefaultMaxRequestMemory = 1024 * 1024 * 1024;
     }
 
     #! Create an async gRPC server
@@ -91,6 +123,9 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
     */
     constructor(ProtobufSchema schema, *hash<GrpcServerOptions> opts) {
         m_opts = opts;
+        m_max_message_size = opts.max_message_size ?? DefaultMaxMessageSize;
+        m_max_calls = opts.max_concurrent_calls ?? DefaultMaxConcurrentCalls;
+        m_memory = new GrpcServerMemory(opts.max_request_memory ?? DefaultMaxRequestMemory);
 
         if (opts.enable_reflection) {
             GrpcReflectionService reflection(schema);
@@ -100,12 +135,17 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
             m_schema = schema;
         }
 
+        GrpcMessageLimit limit(m_schema.serializeFileDescriptors(),
+            opts.max_message_values ?? DefaultMaxMessageValues, GrpcMessageDecoder::MaxDepth);
         list<auto> services = m_schema.services();
         for (int i = 0; i < services.size(); ++i) {
             m_services{services[i].name} = services[i];
             for (int j = 0; j < services[i].methods.size(); ++j) {
                 hash<ProtobufMethodInfo> method = services[i].methods[j];
                 m_method_info{services[i].name + "/" + method.name} = method;
+                if (!m_decoders{method.input_type}) {
+                    m_decoders{method.input_type} = new GrpcMessageDecoder(m_schema, method.input_type, limit);
+                }
             }
         }
 
@@ -266,8 +306,36 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
     # HttpAsyncTarget callbacks
     # =========================================================================
 
+    #! Called before a request gets a handler thread: refuses a call over the maximum number of calls
+    *hash<HttpRequestResultInfo> prepareHttpRequest(hash<HttpConnectionInfo> info) {
+        # a CONNECT request opens a tunnel, whose data is queued without a limit; gRPC has none
+        if (info.header_info.is_extended_connect) {
+            if (*Queue tunnel = info.header_info.stream_data_queue) {
+                tunnel.setError("GRPC-UNIMPLEMENTED", "gRPC does not support the CONNECT method");
+            }
+            info.sock.resetHttp2Stream(info.header_info.stream_id);
+            return grpcResponseInfo();
+        }
+        {
+            AutoLock al(m_call_lck);
+            if (m_max_calls <= 0 || m_calls < m_max_calls || !info.header_info.http2) {
+                ++m_calls;
+                return NOTHING;
+            }
+        }
+        sendGrpcError(info.sock, info.header_info.stream_id, GRPC_STATUS_RESOURCE_EXHAUSTED,
+            "the server is processing the maximum number of calls; try again later", info.header_info.io_wake);
+        return grpcResponseInfo();
+    }
+
+    #! Called instead of onHttpRequest() for a prepared request that cannot be handled
+    cancelPreparedHttpRequest(hash<HttpConnectionInfo> info) {
+        callEnded();
+    }
+
     #! Called by the async I/O controller when an HTTP/2 request is ready
     hash<HttpRequestResultInfo> onHttpRequest(hash<HttpConnectionInfo> info) {
+        on_exit callEnded();
         # Must be HTTP/2 — gRPC requires it.  If a client somehow sent HTTP/1
         # to a gRPC listener, refuse with a plain 505 so the I/O thread doesn't
         # get stuck waiting for h2op plumbing.
@@ -292,9 +360,27 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         # ensure prompt I/O-thread flushes of the pending frames.
         *code<nothing()> io_wake = info.header_info.io_wake;
 
-        # Route: /<full_service>/<method>
         string path = info.hdr."path" ?? info.hdr.":path" ?? "";
+
+        # The data of the request goes to a queue for one chunk: the rest stays in the stream, whose window the client
+        # cannot exceed.  It is registered first, so that a slow authorization does not stop the other calls of the
+        # connection
+        GrpcCallMemory memory(m_memory);
+        on_exit memory.close();
+        *Queue inbound = registerInboundQueue(info);
+        # the I/O thread discards the data that no one will read
+        on_exit if (inbound) {
+            inbound.setError("GRPC-CANCELLED", "the call has ended");
+        }
+
+        # Route: /<full_service>/<method>
         *hash<auto> route = resolveRoute(path);
+
+        # the method that is called is authorized, not the path of the request, which can name it in another way
+        if (!authorizeCall(route ? route.method_info.full_path : path, metadata, sock, stream_id, io_wake)) {
+            return grpcResponseInfo();
+        }
+
         if (!route) {
             sendGrpcError(sock, stream_id, GRPC_STATUS_UNIMPLEMENTED,
                 sprintf("invalid gRPC path: %y", path), io_wake);
@@ -309,7 +395,7 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
             return grpcResponseInfo();
         }
 
-        *code<nothing(Queue)> register_body_queue = info.header_info.register_body_queue;
+        GrpcMessageDecoder decoder = m_decoders{method_info.input_type};
 
         if (method_info.server_streaming && method_info.client_streaming) {
             # Bidi: live+async mode — handler runs immediately, reads from an
@@ -317,30 +403,28 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
             # No pre-drain of the request body — that would block the
             # interactive read-write-read-write pattern.
             handleBidiStreamLive(sock, stream_id, handler, method_info,
-                metadata, deadline, io_wake, register_body_queue,
-                info.header_info.body);
+                metadata, deadline, io_wake, inbound ?? prebufferedQueue(info.header_info.body), decoder, memory);
         } else if (method_info.server_streaming) {
-            *binary body_data = extractBodyOrSendError(info, sock, stream_id, io_wake);
-            if (!exists body_data) {
+            *hash<auto> request = readRequestOrSendError(info, sock, stream_id, io_wake, inbound, decoder, memory);
+            if (!exists request) {
                 return grpcResponseInfo();
             }
             handleServerStream(sock, stream_id, handler, method_info, metadata,
-                body_data, deadline, io_wake);
+                request, deadline, io_wake);
         } else if (method_info.client_streaming) {
             # Client-streaming also benefits from live mode — handler can
             # process messages as they arrive rather than waiting for
             # END_STREAM — but the contract is a single response after the
             # handler returns, so writes don't need to interleave with reads.
             handleClientStreamLive(sock, stream_id, handler, method_info,
-                metadata, deadline, io_wake, register_body_queue,
-                info.header_info.body);
+                metadata, deadline, io_wake, inbound ?? prebufferedQueue(info.header_info.body), decoder, memory);
         } else {
-            *binary body_data = extractBodyOrSendError(info, sock, stream_id, io_wake);
-            if (!exists body_data) {
+            *hash<auto> request = readRequestOrSendError(info, sock, stream_id, io_wake, inbound, decoder, memory);
+            if (!exists request) {
                 return grpcResponseInfo();
             }
             handleUnary(sock, stream_id, handler, method_info, metadata,
-                body_data, deadline, io_wake);
+                request, deadline, io_wake);
         }
         return grpcResponseInfo();
     }
@@ -441,14 +525,65 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         return {"handler_key": handler_key, "method_info": mi};
     }
 
-    #! Reads the request body of a unary or server-streaming call, or sends the call's error response
-    /** @return the request body, or @ref nothing if reading it failed and a gRPC error response has been sent;
-        a body over a size limit is answered with \c RESOURCE_EXHAUSTED
+    #! Counts the end of a call
+    private callEnded() {
+        AutoLock al(m_call_lck);
+        --m_calls;
+    }
+
+    #! Calls the \c authorize option of the server
+    /** @param path the full path of the method, or the path of the request if there is no such method
+
+        @return @ref False if the call was refused and a gRPC error response has been sent
     */
-    private *binary extractBodyOrSendError(hash<HttpConnectionInfo> info, Socket sock, int stream_id,
+    private bool authorizeCall(string path, hash<string, string> metadata, Socket sock, int stream_id,
             *code<nothing()> io_wake) {
+        if (!m_opts.authorize) {
+            return True;
+        }
         try {
-            return extractBody(info);
+            m_opts.authorize(path, metadata);
+            return True;
+        } catch (hash<ExceptionInfo> ex) {
+            int status = exceptionToStatusCode(ex.err);
+            # the text of an unexpected error is not for a client that is not authorized
+            sendGrpcError(sock, stream_id, status, status == GRPC_STATUS_INTERNAL
+                ? "the authorization of the call failed"
+                : sprintf("%s: %s", ex.err, ex.desc), io_wake);
+            return False;
+        }
+    }
+
+    #! Registers a queue for one chunk of the data of a request
+    /** @return the queue, or @ref nothing if the request is already complete
+    */
+    private *Queue registerInboundQueue(hash<HttpConnectionInfo> info) {
+        if (info.header_info.headers_end_stream || info.header_info.body
+            || !info.header_info.register_body_queue) {
+            return NOTHING;
+        }
+        Queue rv(1);
+        info.header_info.register_body_queue(rv);
+        return rv;
+    }
+
+    #! Reads and decodes the request of a unary or server-streaming call, or sends the call's error response
+    /** @return the request, or @ref nothing if it cannot be used and a gRPC error response has been sent; a body or
+        message over a limit is answered with \c RESOURCE_EXHAUSTED
+    */
+    private *hash<auto> readRequestOrSendError(hash<HttpConnectionInfo> info, Socket sock, int stream_id,
+            *code<nothing()> io_wake, *Queue inbound, GrpcMessageDecoder decoder, GrpcCallMemory memory) {
+        try {
+            binary body = extractBody(info, inbound, memory);
+            if (!body) {
+                return {};
+            }
+            hash<auto> unframed = GrpcHelper::unframeMessage(body);
+            if (unframed.compressed) {
+                throw "GRPC-UNIMPLEMENTED", "compressed messages are not supported";
+            }
+            remove body;
+            return decoder.decode(unframed.data, memory);
         } catch (hash<ExceptionInfo> ex) {
             sendGrpcError(sock, stream_id, exceptionToStatusCode(ex.err), sprintf("%s: %s", ex.err, ex.desc),
                 io_wake);
@@ -466,17 +601,26 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
           @c NOTHING end-of-stream sentinel.  All I/O runs on the I/O thread;
           the handler only @c Queue::get(timeout)s.
 
-        The body is limited by the \c max_request_body_size and \c max_message_size server options as it is read.
+        The body is limited by the \c max_request_body_size and \c max_message_size server options as it is read, and
+        it ends with the first message.
+
+        @param info the request
+        @param inbound the queue that is registered for the data of the request; if it is missing, one is registered
+        @param memory the memory of the call, set to the size of the body as it is read
 
         @throw HTTP-BODY-TOO-LARGE the body exceeded the request body size limit of the HTTP/2 listener
         @throw GRPC-RESOURCE-EXHAUSTED the body exceeds the \c max_request_body_size server option, or its message
-        exceeds the \c max_message_size server option
+        exceeds the \c max_message_size server option, or the server has no memory for it
+        @throw GRPC-INVALID-ARGUMENT there is more data than one message
     */
-    private binary extractBody(hash<HttpConnectionInfo> info) {
+    private binary extractBody(hash<HttpConnectionInfo> info, *Queue inbound, *GrpcCallMemory memory) {
         *auto body = info.header_info.body;
         if (exists body && body) {
             binary bin = body.typeCode() == NT_BINARY ? body : binary(body);
             checkRequestBody(bin);
+            if (memory) {
+                memory.set(bin.size());
+            }
             return bin;
         }
         if (info.header_info.headers_end_stream) {
@@ -487,22 +631,23 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         # handler-thread socket reads happen.  register_body_queue drains any
         # already-buffered DATA frames into the Queue and wakes the I/O
         # thread to pull more.
-        *code<nothing(Queue)> register_body_queue = info.header_info.register_body_queue;
-        if (!register_body_queue) {
+        *Queue body_queue = inbound ?? registerInboundQueue(info);
+        if (!body_queue) {
             # Should not happen for body_streaming dispatches, but be defensive
             throw "GRPC-SERVER-ERROR",
                 "body_streaming dispatch missing register_body_queue closure "
                 "(HttpServerAsyncIo >= 1.0 required)";
         }
-        Queue body_queue(-1);
-        register_body_queue(body_queue);
 
         binary out = binary();
         while (True) {
             auto v = body_queue.get(30s);
             if (v instanceof binary) {
-                out += v;
                 try {
+                    if (memory) {
+                        memory.set(out.size() + v.size());
+                    }
+                    out += v;
                     checkRequestBody(out);
                 } catch (hash<ExceptionInfo> ex) {
                     # stop the body read: the I/O thread discards the rest of the body instead of queuing it
@@ -525,17 +670,22 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
     #! Checks a request body read so far against the size limits of the server
     /** @throw GRPC-RESOURCE-EXHAUSTED the body exceeds the \c max_request_body_size server option, or its first
         message exceeds the \c max_message_size server option
+        @throw GRPC-INVALID-ARGUMENT there is more data than one message
     */
     private checkRequestBody(binary body) {
         if (m_opts.max_request_body_size > 0 && body.size() > m_opts.max_request_body_size) {
             throw "GRPC-RESOURCE-EXHAUSTED", sprintf("the request body exceeds the maximum request body size of %d "
                 "bytes", m_opts.max_request_body_size);
         }
-        if (m_opts.max_message_size > 0 && body.size() >= 5) {
+        if (body.size() >= 5) {
             int len = (body[1] << 24) | (body[2] << 16) | (body[3] << 8) | body[4];
-            if (len > m_opts.max_message_size) {
+            if (m_max_message_size > 0 && len > m_max_message_size) {
                 throw "GRPC-RESOURCE-EXHAUSTED", sprintf("received a message of %d bytes, larger than the "
-                    "maximum message size of %d bytes", len, m_opts.max_message_size);
+                    "maximum message size of %d bytes", len, m_max_message_size);
+            }
+            if (body.size() > len + 5) {
+                throw "GRPC-INVALID-ARGUMENT", sprintf("the request has more data than its message of %d bytes",
+                    len);
             }
         }
     }
@@ -553,13 +703,7 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
     #! send final trailers (with grpc-status + handler's trailing metadata).
     private handleServerStream(Socket client, int stream_id, code handler,
             hash<ProtobufMethodInfo> method_info, hash<string, string> metadata,
-            binary body_data, *date deadline, *code<nothing()> io_wake) {
-        hash<auto> request_body();
-        if (body_data.size() >= 5) {
-            hash<auto> unframed = GrpcHelper::unframeMessage(body_data);
-            request_body = m_schema.decode(method_info.input_type, unframed.data);
-        }
-
+            hash<auto> request_body, *date deadline, *code<nothing()> io_wake) {
         # Build the async stream handle and hand it to GrpcServerStream's
         # async-mode constructor so handlers using stream.write() route
         # through the *Async Socket methods.  io_wake (provided by
@@ -600,26 +744,13 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         }
     }
 
-    #! Build the inbound Queue for live-mode client-streaming / bidi
-    /** If HttpServerAsyncIo provided a register_body_queue closure (standard
-        body_streaming dispatch), register our Queue with it so the I/O thread
-        streams DATA frames to us.  If the body was pre-buffered (headers had
-        END_STREAM, or the I/O thread pre-accumulated), push the body and a
-        NOTHING sentinel so the live reader sees the full input immediately.
+    #! Returns a queue with the complete data of a request, for live-mode client-streaming / bidi
+    /** Used if the request was complete when it was dispatched, so that no queue is registered for it
     */
-    private Queue buildInboundQueue(*code<nothing(Queue)> register_body_queue,
-            *auto prebuffered_body) {
+    private Queue prebufferedQueue(*auto body) {
         Queue q(-1);
-        if (register_body_queue) {
-            register_body_queue(q);
-            return q;
-        }
-        # Fallback: no register_body_queue (e.g. headers_end_stream=True path).
-        # Push whatever body we have and a sentinel so read() returns NOTHING
-        # after the final frame.
-        if (exists prebuffered_body && prebuffered_body) {
-            q.push(prebuffered_body.typeCode() == NT_BINARY
-                ? prebuffered_body : binary(prebuffered_body));
+        if (exists body && body) {
+            q.push(body.typeCode() == NT_BINARY ? body : binary(body));
         }
         q.push(NOTHING);
         return q;
@@ -634,13 +765,13 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
     private handleClientStreamLive(Socket client, int stream_id, code handler,
             hash<ProtobufMethodInfo> method_info, hash<string, string> metadata,
             *date deadline, *code<nothing()> io_wake,
-            *code<nothing(Queue)> register_body_queue, *auto prebuffered_body) {
-        Queue inbound = buildInboundQueue(register_body_queue, prebuffered_body);
+            Queue inbound, GrpcMessageDecoder decoder, GrpcCallMemory memory) {
         AsyncSocketIo::AsyncHttp2ServerStream async_stream(
             client, stream_id, inbound, io_wake);
         GrpcServerStream stream(async_stream, inbound, m_schema,
             method_info.input_type, method_info.output_type, metadata,
-            m_opts.max_message_size ?? 0);
+            m_max_message_size);
+        stream.setLimits(decoder, memory);
 
         hash<auto> response_body;
         try {
@@ -687,13 +818,13 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
     private handleBidiStreamLive(Socket client, int stream_id, code handler,
             hash<ProtobufMethodInfo> method_info, hash<string, string> metadata,
             *date deadline, *code<nothing()> io_wake,
-            *code<nothing(Queue)> register_body_queue, *auto prebuffered_body) {
-        Queue inbound = buildInboundQueue(register_body_queue, prebuffered_body);
+            Queue inbound, GrpcMessageDecoder decoder, GrpcCallMemory memory) {
         AsyncSocketIo::AsyncHttp2ServerStream async_stream(
             client, stream_id, inbound, io_wake);
         GrpcServerStream stream(async_stream, inbound, m_schema,
             method_info.input_type, method_info.output_type, metadata,
-            m_opts.max_message_size ?? 0);
+            m_max_message_size);
+        stream.setLimits(decoder, memory);
 
         int status_code = GRPC_STATUS_OK;
         string status_message = "OK";
@@ -723,13 +854,7 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
     #! Drive the unary dispatch: decode → handler → encode → send via AsyncHttp2ServerStream
     private handleUnary(Socket client, int stream_id, code handler,
             hash<ProtobufMethodInfo> method_info, hash<string, string> metadata,
-            binary body_data, *date deadline, *code<nothing()> io_wake) {
-        hash<auto> request_body();
-        if (body_data.size() >= 5) {
-            hash<auto> unframed = GrpcHelper::unframeMessage(body_data);
-            request_body = m_schema.decode(method_info.input_type, unframed.data);
-        }
-
+            hash<auto> request_body, *date deadline, *code<nothing()> io_wake) {
         hash<auto> response_body;
         try {
             response_body = handler(request_body, metadata);

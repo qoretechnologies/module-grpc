@@ -51,17 +51,65 @@ class RecordingController inherits HttpServerAsyncIo::HttpAsyncSocketIoControlle
 class TestLimitServer inherits Grpc::GrpcServer {
     public {
         *RecordingController recorder;
+
+        #! The queue of the last request
+        *Queue inbound;
+
+        #! The queue of the last CONNECT request
+        *Queue tunnel;
+
+        #! Gets an entry when the server is deleted
+        *Queue deleted;
+    }
+
+    private {
+        Condition m_ended();
     }
 
     constructor(ProtobufSchema schema, *hash<GrpcServerOptions> opts) : GrpcServer(schema, opts) {
+    }
+
+    destructor() {
+        if (deleted) {
+            deleted.push(True);
+        }
     }
 
     binary testExtractBody(hash<HttpServerAsyncIo::HttpConnectionInfo> info) {
         return extractBody(info);
     }
 
+    #! Returns the number of calls counted and the memory in use when no more than the given number of calls is left
+    /** The client has the response of a call before the server's thread has ended it */
+    list<int> testUsage(int calls = 0) {
+        AutoLock al(m_call_lck);
+        while (m_calls > calls) {
+            if (m_ended.wait(m_call_lck, 30s)) {
+                break;
+            }
+        }
+        return (m_calls, m_memory.getUsed());
+    }
+
     int testStatusCode(string err) {
         return exceptionToStatusCode(err);
+    }
+
+    *hash<HttpServerAsyncIo::HttpRequestResultInfo> prepareHttpRequest(
+            hash<HttpServerAsyncIo::HttpConnectionInfo> info) {
+        if (info.header_info.is_extended_connect) {
+            tunnel = info.header_info.stream_data_queue;
+        }
+        return GrpcServer::prepareHttpRequest(info);
+    }
+
+    private *Queue registerInboundQueue(hash<HttpServerAsyncIo::HttpConnectionInfo> info) {
+        return inbound = GrpcServer::registerInboundQueue(info);
+    }
+
+    private callEnded() {
+        GrpcServer::callEnded();
+        m_ended.broadcast();
     }
 
     private HttpServerAsyncIo::HttpAsyncSocketIoController createController(
@@ -85,10 +133,31 @@ public class GrpcLimitsTest inherits QUnit::Test {
         addTestCase("server: server-streaming request body limit", \testServerStreamBodyLimit());
         addTestCase("server: bidi message size limit", \testServerBidiMessageLimit());
         addTestCase("server: client-streaming message size limit", \testServerClientStreamMessageLimit());
-        addTestCase("server: no limits by default", \testServerNoLimits());
+        addTestCase("server: limits switched off", \testServerNoLimits());
         addTestCase("server: listener body limit error ends a body read", \testServerBodyTooLargeUnary());
         addTestCase("server: listener body limit error ends a stream read", \testServerBodyTooLargeStream());
         addTestCase("server: limit errors map to RESOURCE_EXHAUSTED", \testServerStatusMapping());
+
+        addTestCase("server: default message size limit", \testServerDefaultMessageLimit());
+        addTestCase("server: number of values and depth of a message", \testServerValueLimit());
+        addTestCase("server: count of values", \testValueCount());
+        addTestCase("server: number of calls", \testServerCallLimit());
+        addTestCase("server: values of proto2 messages", \testProto2ValueCount());
+        addTestCase("server: proto2 methods", \testProto2Server());
+        addTestCase("server: calls of a client that ends its connection", \testServerConnectionEnded());
+        addTestCase("server: messages that are not well-formed", \testMalformedMessage());
+        addTestCase("server: descriptors with groups", \testDescriptorGroups());
+        addTestCase("server: descriptors with nested types", \testDescriptorDepth());
+        addTestCase("server: memory of all calls", \testServerMemoryLimit());
+        addTestCase("server: memory of decoded values", \testServerMemoryOfValues());
+        addTestCase("server: queue and count of a call", \testServerInboundQueue());
+        addTestCase("server: Flight message size limit", \testFlightMessageLimit());
+        addTestCase("server: authorize", \testServerAuthorize());
+        addTestCase("server: authorize gets the method that is called", \testServerAuthorizeMethod());
+        addTestCase("server: CONNECT requests", \testServerConnect());
+        addTestCase("server: authorize and the end of the server", \testServerAuthorizeRelease());
+        addTestCase("server: authorize before the request is read", \testServerAuthorizeFirst());
+        addTestCase("server: requests that are not valid", \testServerInvalidRequests());
 
         # client
         addTestCase("client: frame buffer message size limit", \testClientFrameBufferLimit());
@@ -117,10 +186,18 @@ public class GrpcLimitsTest inherits QUnit::Test {
     /** No data is sent after the request, so the call does not depend on how the client handles the stream after
         the server has answered it.
     */
-    private hash<GrpcCallResult> sendStreamingRequest(GrpcChannel channel, string path, binary body) {
+    private hash<GrpcCallResult> sendStreamingRequest(GrpcChannel channel, string path, binary body,
+            bool end = True) {
         HttpClientIo::HttpClientStreamHandle stream = channel.acquireStream();
         stream.startStreaming("POST", path, GrpcHelper::buildRequestHeaders(path), True);
-        stream.sendData(body, True);
+        try {
+            stream.sendData(body, end);
+        } catch (hash<ExceptionInfo> ex) {
+            # the server can end the call before it has all data
+            if (!GrpcHelper::isStreamNotWritableError(ex.err)) {
+                rethrow;
+            }
+        }
         while (True) {
             auto data = stream.readData(30s);
             if (!exists data) {
@@ -140,21 +217,21 @@ public class GrpcLimitsTest inherits QUnit::Test {
 
     #! Starts a server and returns its port
     private int startServer(GrpcServer server) {
-        int port = server.addInsecurePort("localhost:0");
+        int port = server.addInsecurePort("127.0.0.1:0");
         server.start();
         return port;
     }
 
     testServerListenerLimit() {
         TestLimitServer server(getSchema(), <GrpcServerOptions>{"max_request_body_size": 4096});
-        server.addInsecurePort("localhost:0");
-        server.addInsecurePort("localhost:0");
+        server.addInsecurePort("127.0.0.1:0");
+        server.addInsecurePort("127.0.0.1:0");
         server.start();
         on_exit server.shutdown();
         assertEq((4096, 4096), server.recorder.body_limits);
 
         TestLimitServer unlimited(getSchema());
-        unlimited.addInsecurePort("localhost:0");
+        unlimited.addInsecurePort("127.0.0.1:0");
         unlimited.start();
         on_exit unlimited.shutdown();
         assertEq((0,), unlimited.recorder.body_limits);
@@ -172,7 +249,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
         int port = startServer(server);
         on_exit server.shutdown();
 
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
@@ -203,7 +280,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
         int port = startServer(server);
         on_exit server.shutdown();
 
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
@@ -230,7 +307,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
         int port = startServer(server);
         on_exit server.shutdown();
 
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
 
         hash<GrpcCallResult> result = sendStreamingRequest(channel, "/test.TestService/ServerStream",
@@ -268,7 +345,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
         int port = startServer(server);
         on_exit server.shutdown();
 
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
 
         # a message within the limit, then one over it, and one more that is never read
@@ -296,7 +373,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
         int port = startServer(server);
         on_exit server.shutdown();
 
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
 
         hash<GrpcCallResult> result = sendStreamingRequest(channel, "/test.TestService/ClientStream",
@@ -313,7 +390,12 @@ public class GrpcLimitsTest inherits QUnit::Test {
 
     testServerNoLimits() {
         ProtobufSchema schema = getSchema();
-        GrpcServer server(schema);
+        GrpcServer server(schema, <GrpcServerOptions>{
+            "max_message_size": 0,
+            "max_message_values": 0,
+            "max_concurrent_calls": 0,
+            "max_request_memory": 0,
+        });
         server.registerHandler("TestService", "UnaryCall",
             hash<auto> sub(hash<auto> request, hash<string, string> metadata) {
                 return {"message": "size " + request.name.size()};
@@ -327,18 +409,1054 @@ public class GrpcLimitsTest inherits QUnit::Test {
         int port = startServer(server);
         on_exit server.shutdown();
 
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
         # larger than the default HTTP/2 flow-control window, so the body arrives in several reads
-        string big = strmul("g", 200000);
+        # and larger than the default maximum message size
+        string big = strmul("g", 5000000);
         hash<GrpcCallResult> result = client.call("UnaryCall", {"name": big});
         assertEq(GRPC_STATUS_OK, result.status_code);
-        assertEq("size 200000", result.body.message);
+        assertEq("size 5000000", result.body.message);
 
         result = sendStreamingRequest(channel, "/test.TestService/BidiStream", frameRequest(schema, big));
         assertEq(GRPC_STATUS_OK, result.status_code);
+    }
+
+    #! Returns a schema with repeated, nested and map fields, for the method Limits.Call and others
+    private ProtobufSchema getShapeSchema() {
+        return ProtobufSchema::fromContent("syntax = \"proto3\";
+package shape;
+message Record { int32 a = 1; int32 b = 2; string c = 3; }
+message Shape {
+    repeated int32 ints = 1;
+    repeated string strings = 2;
+    repeated Record records = 3;
+    map<string, Record> record_map = 4;
+    map<int32, int32> int_map = 5;
+    Shape child = 6;
+    repeated double doubles = 7;
+    repeated int32 unpacked = 8 [packed = false];
+    oneof choice { string s = 9; Record r = 10; }
+    repeated float floats = 11;
+}
+service Limits {
+    rpc Call(Shape) returns (Shape);
+    rpc Chat(stream Shape) returns (stream Shape);
+}
+", "shape.proto");
+    }
+
+    #! Returns the status of a unary request with the given message data
+    private hash<GrpcCallResult> sendMessage(GrpcChannel channel, string path, binary message) {
+        return sendStreamingRequest(channel, path, GrpcHelper::frameMessage(message));
+    }
+
+    testServerDefaultMessageLimit() {
+        ProtobufSchema schema = getSchema();
+        TestLimitServer server(schema);
+        server.registerHandler("TestService", "UnaryCall",
+            hash<auto> sub(hash<auto> request, hash<string, string> metadata) {
+                return {"status": request.name.size()};
+            });
+        int port = startServer(server);
+        on_exit server.shutdown();
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        GrpcClient client(channel, schema, "TestService");
+
+        assertEq(4 * 1024 * 1024, GrpcServer::DefaultMaxMessageSize);
+        # 1 byte of field header and 4 bytes of length
+        int max = GrpcServer::DefaultMaxMessageSize - 5;
+        hash<GrpcCallResult> result = client.call("UnaryCall", {"name": strmul("a", max)});
+        assertEq(GRPC_STATUS_OK, result.status_code);
+        assertEq(max, result.body.status);
+        # a request that only declares the size is refused, too
+        result = sendStreamingRequest(channel, "/test.TestService/UnaryCall", <00004000010a>);
+        assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, result.status_code);
+        assertRegex("received a message of 4194305 bytes, larger than", result.status_message);
+
+        assertEq(64 * 1024 * 1024, ArrowFlightServer::DefaultMaxFlightMessageSize);
+    }
+
+    testServerValueLimit() {
+        ProtobufSchema schema = getShapeSchema();
+        TestLimitServer server(schema, <GrpcServerOptions>{"max_message_values": 1000});
+        int calls = 0;
+        server.registerHandler("Limits", "Call",
+            hash<auto> sub(hash<auto> request, hash<string, string> metadata) {
+                ++calls;
+                return {};
+            });
+        list<int> read = ();
+        server.registerHandler("Limits", "Chat",
+            sub(GrpcServerStream stream, hash<string, string> metadata) {
+                while (*hash<auto> msg = stream.read(30s)) {
+                    read += msg.ints.size();
+                }
+            });
+        int port = startServer(server);
+        on_exit server.shutdown();
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+
+        binary small = schema.encode("shape.Shape", {"ints": map $1, xrange(0, 900)});
+        binary large = schema.encode("shape.Shape", {"ints": map $1, xrange(1, 1100)});
+        assertEq(GRPC_STATUS_OK, sendMessage(channel, "/shape.Limits/Call", small).status_code);
+        hash<GrpcCallResult> result = sendMessage(channel, "/shape.Limits/Call", large);
+        assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, result.status_code, result.status_message);
+        assertEq(1, calls);
+
+        # empty records of two bytes with four values each
+        binary records = binary();
+        for (int i = 0; i < 300; ++i) {
+            records += <1a00>;
+        }
+        result = sendMessage(channel, "/shape.Limits/Call", records);
+        assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, result.status_code, result.status_message);
+
+        result = sendStreamingRequest(channel, "/shape.Limits/Chat", GrpcHelper::frameMessage(small)
+            + GrpcHelper::frameMessage(large) + GrpcHelper::frameMessage(small));
+        assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, result.status_code, result.status_message);
+        assertEq((900,), read);
+
+        # depth
+        assertEq(GRPC_STATUS_OK, sendMessage(channel, "/shape.Limits/Call", nest(50)).status_code);
+        result = sendMessage(channel, "/shape.Limits/Call", nest(150));
+        assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, result.status_code, result.status_message);
+        assertEq((0, 0), server.testUsage());
+    }
+
+    #! Returns a message with nested messages
+    private binary nest(int depth) {
+        binary rv = binary();
+        for (int i = 1; i < depth; ++i) {
+            int size = rv.size();
+            rv = (size < 128 ? <32> + chr8(size) : <32> + chr8(size & 0x7f | 0x80) + chr8(size >> 7)) + rv;
+        }
+        return rv;
+    }
+
+    #! Returns one byte
+    private binary chr8(int c) {
+        return parse_hex_string(sprintf("%02x", c));
+    }
+
+    #! the values counted before a message is decoded are not fewer than those of the decoded message
+    testValueCount() {
+        ProtobufSchema schema = getShapeSchema();
+        list<binary> files = schema.serializeFileDescriptors();
+        GrpcMessageLimit limit(files, 0, 100);
+        hash<auto> record = {"a": 1, "b": 2, "c": "x"};
+        hash<auto> empty = {};
+        list<hash<auto>> msgs = (
+            {},
+            {"ints": map $1 * 100, xrange(1, 50)},
+            {"unpacked": map $1, xrange(1, 50)},
+            {"doubles": map $1.toFloat(), xrange(1, 50)},
+            {"strings": map $1.toString(), xrange(1, 50)},
+            {"records": map record, xrange(1, 50)},
+            {"records": map empty, xrange(1, 50)},
+            {"int_map": map {$1.toString(): $1}, xrange(1, 50)},
+            {"record_map": map {$1.toString(): record}, xrange(1, 50)},
+            {"record_map": map {$1.toString(): empty}, xrange(1, 50)},
+            {"child": {"child": {"r": record, "ints": (1, 2, 3)}}},
+            {"s": "x"},
+        );
+        foreach hash<auto> msg in (msgs) {
+            binary data = schema.encode("shape.Shape", msg);
+            int counted = limit.check("shape.Shape", data);
+            int real = countValues(schema.decode("shape.Shape", data));
+            assertGe(real, counted, sprintf("message %d", $#));
+            # the count is an estimate of the same size
+            assertLe(2 * real + 20, counted, sprintf("message %d", $#));
+            # data that ends early is refused, or it is a valid message with fewer fields
+            for (int i = 0; i < data.size(); i += 7) {
+                checkPart(limit, schema, "shape.Shape", data.substr(0, i));
+            }
+        }
+
+        GrpcMessageLimit max(files, 100, 5);
+        assertThrows("GRPC-RESOURCE-EXHAUSTED", \max.check(), ("shape.Shape",
+            schema.encode("shape.Shape", {"ints": map $1, xrange(1, 101)})));
+        assertThrows("GRPC-RESOURCE-EXHAUSTED", \max.check(), ("shape.Shape", nest(6)));
+        assertGt(0, max.check("shape.Shape", nest(5)));
+
+        # a numeric field with a length and no value, and fields that the type or a map entry does not have, are kept as
+        # unknown fields: each counts
+        int none = limit.check("shape.Shape", binary());
+        foreach binary field in (<4200>, <420180>, <0a00>, <3a00>, <3a0101>, <5a00>, <5a0101>, <a00601>,
+                <a50601000000>) {
+            assertEq(none + 1000, limit.check("shape.Shape", repeat(field, 1000)), field.toHex());
+        }
+        foreach string map_field in ("2a", "22") {
+            int entry = limit.check("shape.Shape", mapEntry(map_field, binary()));
+            assertEq(entry, limit.check("shape.Shape", mapEntry(map_field, <0801>)));
+            foreach binary field in (<1a00>, <1801>, <1d01000000>) {
+                assertEq(entry + 998, limit.check("shape.Shape", mapEntry(map_field, repeat(field, 1000))),
+                    field.toHex());
+            }
+        }
+
+        assertThrows("GRPC-MESSAGE-LIMIT-ERROR", "shape.None", \max.check(), ("shape.None", binary()));
+        assertThrows("GRPC-MESSAGE-LIMIT-ERROR", sub () { new GrpcMessageLimit(files, 1, 0); });
+        assertThrows("GRPC-MESSAGE-LIMIT-ERROR", sub () { new GrpcMessageLimit(files, 1, 1001); });
+        # descriptors that end early, and one without the definition of a type
+        foreach binary bad in ((files[0].substr(0, files[0].size() - 1), <22>, <2203>, <2200>, <23>,
+                <22090a01411204180128>)) {
+            assertThrows("GRPC-MESSAGE-LIMIT-ERROR", sub () { new GrpcMessageLimit((bad,), 1, 1); });
+        }
+        # message A { B b = 1; }
+        assertThrows("GRPC-MESSAGE-LIMIT-ERROR", "'B' has no definition", sub () {
+            new GrpcMessageLimit((<22120a0141120d0a016218012001280b32022e42>,), 1, 1);
+        });
+        assertThrows("GRPC-MESSAGE-LIMIT-ERROR", sub () { max.copy(); });
+    }
+
+    #! Data is refused only if the decoder refuses it, too, and it is not counted with fewer values than decoded
+    private checkPart(GrpcMessageLimit limit, ProtobufSchema schema, string type, binary data) {
+        *int counted;
+        try {
+            counted = limit.check(type, data);
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("GRPC-INVALID-ARGUMENT", ex.err);
+        }
+        *hash<auto> decoded;
+        try {
+            decoded = schema.decode(type, data);
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("PROTOBUF-DECODE-ERROR", ex.err);
+        }
+        if (decoded) {
+            assertGe(countValues(decoded), counted ?? 0, data.toHex());
+        }
+    }
+
+    #! data that is not well-formed is refused before it is decoded
+    /** The decoder builds the values of a nested message that is longer than the rest of the data before it reports the
+        error
+    */
+    testMalformedMessage() {
+        ProtobufSchema schema = getShapeSchema();
+        GrpcMessageLimit limit(schema.serializeFileDescriptors(), 1000, 100);
+        binary records = repeat(<1a00>, 1000);
+        # 2000 and 2001 bytes
+        binary exact = <32d00f> + records;
+        binary longer = <32d10f> + records;
+        assertThrows("GRPC-RESOURCE-EXHAUSTED", \limit.check(), ("shape.Shape", exact));
+        assertThrows("GRPC-INVALID-ARGUMENT", "not a valid shape.Shape message", \limit.check(),
+            ("shape.Shape", longer));
+        # the same in a message in a message, in the value of a map entry and in the entry
+        foreach binary data in ((<32d40f> + longer, <32d30f> + longer, mapEntry("22", <0a016112d10f> + records),
+                <22d10f0a01611200>, <3205220312051a>)) {
+            assertThrows("GRPC-INVALID-ARGUMENT", \limit.check(), ("shape.Shape", data));
+        }
+        # numbers and tags that end early, field types that do not exist, ends of groups without a start or with
+        # another number, a group without an end, a tag with more than five bytes, and fields with the number 0; alone
+        # and in a map entry
+        foreach binary data in ((<08>, <0880>, <80>, <3d000000>, <39000000>, <0a01>, <0a>, <0e>, <0f>, <0c>, <a306>,
+                <a306ac06>, <92808080800000>, <0000>, <0200>, <0304>, <04>)) {
+            assertThrows("PROTOBUF-DECODE-ERROR", \schema.decode(), ("shape.Shape", data));
+            assertThrows("GRPC-INVALID-ARGUMENT", \limit.check(), ("shape.Shape", data));
+            assertThrows("GRPC-INVALID-ARGUMENT", \limit.check(), ("shape.Shape", mapEntry("22", data)));
+        }
+
+        TestLimitServer server(schema, <GrpcServerOptions>{"max_message_values": 1000});
+        int calls = 0;
+        server.registerHandler("Limits", "Call",
+            hash<auto> sub(hash<auto> request, hash<string, string> metadata) {
+                ++calls;
+                return {};
+            });
+        server.registerHandler("Limits", "Chat",
+            sub(GrpcServerStream stream, hash<string, string> metadata) {
+                if (stream.read(30s)) {
+                    ++calls;
+                }
+            });
+        int port = startServer(server);
+        on_exit server.shutdown();
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        foreach string method in (("Call", "Chat")) {
+            hash<GrpcCallResult> result = sendMessage(channel, "/shape.Limits/" + method, longer);
+            assertEq(GRPC_STATUS_INVALID_ARGUMENT, result.status_code, result.status_message);
+            # the message of the check, not of the decoder
+            assertRegex("the data is not a valid shape.Shape message", result.status_message);
+        }
+        assertEq(0, calls);
+        assertEq((0, 0), server.testUsage());
+    }
+
+    #! a schema can use custom options that are groups
+    testDescriptorGroups() {
+        # message A { option (x).a = 2; } where the custom option 50004 is a group
+        GrpcMessageLimit limit((<220d0a01413a08a3b5180802a4b518>,), 0, 100);
+        assertEq(1, limit.check("A", binary()));
+        # all kinds of fields, and a group in the group
+        new GrpcMessageLimit((<22240a01413a1fa3b51808020901020304050607081501020304220161330801342800a4b518>,), 0, 100);
+        # without an end, with the end of another group, and with values that end early
+        foreach binary bad in ((<220a0a01413a05a3b5180802>, <220d0a01413a08a3b5180802acb518>,
+                <220a0a01413a05a3b5180880>, <220b0a01413a06a3b518220561>, <220b0a01413a06a3b518090000>,
+                <220a0a01413a05a3b5180e01>)) {
+            assertThrows("GRPC-MESSAGE-LIMIT-ERROR", sub () { new GrpcMessageLimit((bad,), 1, 1); });
+        }
+    }
+
+    #! the nesting of the types of a descriptor is limited
+    testDescriptorDepth() {
+        code<binary(int)> get_file = binary sub (int levels) {
+            # message A in message A; each has its name first
+            binary msg = <0a0141>;
+            for (int i = 1; i < levels; ++i) {
+                msg = <0a01411a> + varint(msg.size()) + msg;
+            }
+            return <22> + varint(msg.size()) + msg;
+        };
+        GrpcMessageLimit limit((get_file(100),), 0, 100);
+        assertEq(1, limit.check("A" + strmul(".A", 99), binary()));
+        foreach int levels in ((101, 20000)) {
+            assertThrows("GRPC-MESSAGE-LIMIT-ERROR", sub () { new GrpcMessageLimit((get_file(levels),), 1, 1); });
+        }
+    }
+
+    private static binary varint(int i) {
+        binary rv = binary();
+        do {
+            rv += parse_hex_string(sprintf("%02x", (i & 0x7f) | (i > 0x7f ? 0x80 : 0)));
+            i >>= 7;
+        } while (i);
+        return rv;
+    }
+
+    #! Returns a proto2 schema with groups, extensions and a message set
+    private ProtobufSchema getProto2Schema() {
+        return ProtobufSchema::fromContent("syntax = \"proto2\";
+package old;
+message Record { optional int32 a = 1; optional int32 b = 2; optional string c = 3; }
+message Shape {
+    repeated group Item = 1 { optional int32 a = 1; optional int32 b = 2; }
+    repeated Record records = 2;
+    repeated int32 ints = 3 [packed = true];
+    map<string, Record> record_map = 4;
+    extensions 100 to 200;
+    extend Shape { repeated Record nested_ext = 101; }
+}
+extend Shape { repeated int32 packed_ext = 100 [packed = true]; }
+message Set { option message_set_wire_format = true; extensions 4 to max; }
+message SetRecord {
+    extend Set { optional SetRecord ext = 1000; }
+    repeated Record records = 1;
+    optional Set set = 2;
+}
+service Limits { rpc Call (Shape) returns (Record); }
+", "old.proto");
+    }
+
+    #! groups, extensions and long tags are counted as the values that they are decoded to
+    testProto2ValueCount() {
+        ProtobufSchema schema = getProto2Schema();
+        GrpcMessageLimit limit(schema.serializeFileDescriptors(), 0, 100);
+        # the data of one field, and the data of the same field with a tag of five bytes that has a bit above the
+        # lowest 32, which the decoder ignores
+        list<list<binary>> rows = (
+            # groups; the last one with a long end tag, too
+            (repeat(<0b0c>, 1000), repeat(<8b808080100c>, 1000), repeat(<8b808080108c80808010>, 1000)),
+            # messages
+            (repeat(<1200>, 1000), repeat(<928080801000>, 1000)),
+            # packed values
+            (<1ae807> + repeat(<01>, 1000), <9a80808010e807> + repeat(<01>, 1000)),
+            # map entries with a message
+            (mapEntry("22", <0a01611200>), mapEntry("a280808010", <0a01611200>),
+                mapEntry("22", <0a0161928080801000>)),
+            # extensions
+            (repeat(<aa0600>, 1000), repeat(<aa8680801000>, 1000)),
+            (<a206e807> + repeat(<01>, 1000), <a286808010e807> + repeat(<01>, 1000)),
+        );
+        foreach list<binary> row in (rows) {
+            int normal = limit.check("old.Shape", row[0]);
+            foreach binary data in (row) {
+                string label = sprintf("row %d: %s", $#, data.substr(0, 10).toHex());
+                int real = countValues(schema.decode("old.Shape", data));
+                assertGe(real, limit.check("old.Shape", data), label);
+                assertEq(normal, limit.check("old.Shape", data), label);
+            }
+        }
+        # a tag has at most five bytes
+        binary six = <92808080800000>;
+        assertThrows("PROTOBUF-DECODE-ERROR", \schema.decode(), ("old.Shape", six));
+        assertThrows("GRPC-INVALID-ARGUMENT", \limit.check(), ("old.Shape", six + repeat(<1200>, 1000)));
+
+        # a value in the other encoding than that of the field is an unknown field with any data
+        foreach binary data in ((<0a0108>, <130a05611408>, <130a056161616161140800>, <13220112140800>)) {
+            checkPart(limit, schema, "old.Shape", data);
+        }
+        assertEq(limit.check("old.Shape", binary()) + 1, limit.check("old.Shape", <0a0108>));
+        assertEq(limit.check("old.Shape", binary()) + 2, limit.check("old.Shape", <130a010814>));
+
+        # the items of a message set, with the number of the extension before and after its message
+        binary records = <1ad00f> + repeat(<0a00>, 1000);
+        foreach binary item in ((<0b10e807> + records + <0c>, <0b> + records + <10e8070c>)) {
+            int real = countValues(schema.decode("old.Set", item));
+            assertGe(real, limit.check("old.Set", item), item.substr(0, 5).toHex());
+            assertGe(4000, limit.check("old.Set", item), item.substr(0, 5).toHex());
+        }
+        # items without a number, a message or both, or with an unknown number
+        foreach binary item in ((<0b0c>, <0b10010c>, <0b1a000c>, <0b10e8070c>, <0b10011a0108>)) {
+            checkPart(limit, schema, "old.Set", item);
+        }
+        # items that end early or have anything else are refused
+        foreach binary item in ((<0b>, <0b10>, <0b10e807>, <0b10e8071a>, <0b10e8071a05>, <0b0b0c0c>, <0b0d>, <0b09>,
+                <0b10e80710e8070c>, <0b1a001a000c>, <0b2b2c10e807> + records + <0c>, <0b90000710e807> + records + <0c>,
+                <0b10e807> + records + <8c00>)) {
+            assertThrows("GRPC-INVALID-ARGUMENT", \limit.check(), ("old.Set", item));
+        }
+        # an item, its message and the message set in it are three levels
+        binary nested = binary();
+        for (int i = 0; i < 40; ++i) {
+            nested = <0b10e8071a> + size2(nested.size()) + nested + <0c>;
+            nested = <12> + size2(nested.size()) + nested;
+            if (i == 29) {
+                checkPart(limit, schema, "old.SetRecord", nested);
+                assertGt(100, limit.check("old.SetRecord", nested));
+            }
+        }
+        assertThrows("GRPC-RESOURCE-EXHAUSTED", \limit.check(), ("old.SetRecord", nested));
+        # the extension's message is checked, too
+        assertThrows("GRPC-INVALID-ARGUMENT", \limit.check(), ("old.Set", <0b10e8071a020a010c>));
+    }
+
+    #! a server serves methods with proto2 types, and limits their messages
+    testProto2Server() {
+        ProtobufSchema schema = getProto2Schema();
+        TestLimitServer server(schema, <GrpcServerOptions>{"max_message_values": 1000});
+        Queue requests();
+        server.registerHandler("Limits", "Call",
+            hash<auto> sub(hash<auto> request, hash<string, string> metadata) {
+                requests.push(request);
+                return {};
+            });
+        int port = startServer(server);
+        on_exit server.shutdown();
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        assertEq(GRPC_STATUS_OK, sendMessage(channel, "/old.Limits/Call", <0b08050c>).status_code);
+        hash<auto> request = requests.get(30s);
+        assertEq(5, request.firstValue()[0].a);
+        foreach binary data in ((repeat(<8b808080100c>, 1000), repeat(<928080801000>, 1000), repeat(<aa0600>, 1000))) {
+            assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, sendMessage(channel, "/old.Limits/Call", data).status_code);
+        }
+        assertEq(0, requests.size());
+        assertEq((0, 0), server.testUsage());
+    }
+
+    private static binary repeat(binary b, int n) {
+        binary rv = binary();
+        for (int i = 0; i < n; ++i) {
+            rv += b;
+        }
+        return rv;
+    }
+
+    #! Returns a size as a varint of two bytes
+    private static binary size2(int size) {
+        return parse_hex_string(sprintf("%02x%02x", (size & 0x7f) | 0x80, size >> 7));
+    }
+
+    #! Returns a map entry with the given fields; the size takes three bytes
+    private static binary mapEntry(string tag, binary fields) {
+        int size = fields.size();
+        string hex = tag + sprintf("%02x%02x%02x", (size & 0x7f) | 0x80, ((size >> 7) & 0x7f) | 0x80, size >> 14);
+        return parse_hex_string(hex) + fields;
+    }
+
+    #! Returns the number of values in decoded data
+    private int countValues(auto v) {
+        int rv = 1;
+        if (v.typeCode() == NT_HASH) {
+            foreach auto e in (v.values()) {
+                rv += countValues(e);
+            }
+        } else if (v.typeCode() == NT_LIST) {
+            foreach auto e in (v) {
+                rv += countValues(e);
+            }
+        }
+        return rv;
+    }
+
+    testServerCallLimit() {
+        ProtobufSchema schema = getSchema();
+        TestLimitServer server(schema, <GrpcServerOptions>{"max_concurrent_calls": 2});
+        Queue started();
+        server.registerHandler("TestService", "BidiStream",
+            sub(GrpcServerStream stream, hash<string, string> metadata) {
+                started.push(True);
+                while (stream.read(30s)) {
+                }
+            });
+        server.registerHandler("TestService", "UnaryCall",
+            hash<auto> sub(hash<auto> request, hash<string, string> metadata) {
+                return {"message": "ok"};
+            });
+        int port = startServer(server);
+        on_exit server.shutdown();
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        GrpcClient client(channel, schema, "TestService");
+
+        # two open streams
+        list<HttpClientIo::HttpClientStreamHandle> streams = ();
+        for (int i = 0; i < 2; ++i) {
+            HttpClientIo::HttpClientStreamHandle stream = channel.acquireStream();
+            string path = "/test.TestService/BidiStream";
+            stream.startStreaming("POST", path, GrpcHelper::buildRequestHeaders(path), True);
+            streams += stream;
+            started.get(30s);
+        }
+        assertEq((2, 0), server.testUsage(2));
+        # also on another connection
+        GrpcChannel other("http://127.0.0.1:" + port);
+        on_exit other.shutdown();
+        foreach GrpcChannel c in ((channel, other)) {
+            hash<GrpcCallResult> result = (new GrpcClient(c, schema, "TestService")).call("UnaryCall", {"name": "x"});
+            assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, result.status_code);
+            assertRegex("maximum number of calls", result.status_message);
+        }
+        # the end of a stream makes room
+        streams[0].sendData(binary(), True);
+        while (True) {
+            auto data = streams[0].readData(30s);
+            if (!exists data || (data.typeCode() == NT_HASH && data.end_stream)) {
+                break;
+            }
+        }
+        assertEq((1, 0), server.testUsage(1));
+        assertEq(GRPC_STATUS_OK, client.call("UnaryCall", {"name": "x"}).status_code);
+        streams[1].sendData(binary(), True);
+    }
+
+    #! the calls of a client that ends its connection end with it, and make room for others
+    testServerConnectionEnded() {
+        ProtobufSchema schema = getSchema();
+        TestLimitServer server(schema, <GrpcServerOptions>{"max_concurrent_calls": 2});
+        Queue started();
+        server.registerHandler("TestService", "BidiStream",
+            sub(GrpcServerStream stream, hash<string, string> metadata) {
+                started.push(True);
+                # longer than testUsage() waits
+                while (stream.read(90s)) {
+                }
+            });
+        server.registerHandler("TestService", "UnaryCall",
+            hash<auto> sub(hash<auto> request, hash<string, string> metadata) {
+                return {"message": "ok"};
+            });
+        int port = startServer(server);
+        on_exit server.shutdown();
+
+        Socket sock();
+        on_exit sock.close();
+        sock.connect("127.0.0.1:" + port, 10s);
+        sock.send(binary("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") + h2Frame(4, 0, 0, binary()));
+        foreach int id in ((1, 3)) {
+            sock.send(h2Frame(1, 4, id, h2Headers({
+                ":method": "POST",
+                ":scheme": "http",
+                ":path": "/test.TestService/BidiStream",
+                ":authority": "localhost",
+                "content-type": "application/grpc",
+                "te": "trailers",
+            })));
+            started.get(30s);
+        }
+        assertEq((2, 0), server.testUsage(2));
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        GrpcClient client(channel, schema, "TestService");
+        assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, client.call("UnaryCall", {"name": "x"}).status_code);
+
+        # an end without a reset
+        sock.shutdown();
+        assertEq((0, 0), server.testUsage());
+        assertEq(GRPC_STATUS_OK, client.call("UnaryCall", {"name": "x"}).status_code);
+    }
+
+    testServerMemoryLimit() {
+        ProtobufSchema schema = getSchema();
+        TestLimitServer server(schema, <GrpcServerOptions>{"max_request_memory": 300000});
+        Queue held();
+        Queue go();
+        server.registerHandler("TestService", "UnaryCall",
+            hash<auto> sub(hash<auto> request, hash<string, string> metadata) {
+                if (request.id == 1) {
+                    held.push(server.testUsage(1)[1]);
+                    go.get(30s);
+                }
+                return {"message": "ok"};
+            });
+        Queue read();
+        server.registerHandler("TestService", "BidiStream",
+            sub(GrpcServerStream stream, hash<string, string> metadata) {
+                while (stream.read(30s)) {
+                    read.push(True);
+                }
+            });
+        int port = startServer(server);
+        on_exit server.shutdown();
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        GrpcClient client(channel, schema, "TestService");
+
+        # one request of more than the limit
+        hash<GrpcCallResult> result = client.call("UnaryCall", {"name": strmul("a", 100001)});
+        assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, result.status_code);
+        assertRegex("maximum amount of memory", result.status_message);
+
+        # a request that a handler works with and another one
+        Queue done();
+        background sub () {
+            done.push((new GrpcClient(channel, schema, "TestService")).call("UnaryCall",
+                {"name": strmul("a", 60000), "id": 1}).status_code);
+        }();
+        assertGt(180000, held.get(30s));
+        assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, client.call("UnaryCall", {"name": strmul("a", 60000)}).status_code);
+        assertEq(GRPC_STATUS_OK, client.call("UnaryCall", {"name": "small"}).status_code);
+        go.push(True);
+        assertEq(GRPC_STATUS_OK, done.get(30s));
+        assertEq((0, 0), server.testUsage());
+        assertEq(GRPC_STATUS_OK, client.call("UnaryCall", {"name": strmul("a", 60000)}).status_code);
+        server.testUsage();
+
+        # the messages of a stream
+        binary frame = frameRequest(schema, strmul("b", 20000));
+        result = sendStreamingRequest(channel, "/test.TestService/BidiStream", frame + frame + frame);
+        assertEq(GRPC_STATUS_OK, result.status_code, result.status_message);
+        assertEq(3, read.size());
+        assertEq(0, server.testUsage()[1]);
+
+        # data that is received counts before its message is complete
+        binary part = <0000061a80> + binary(strmul("c", 350000));
+        foreach string method in (("UnaryCall", "BidiStream")) {
+            result = sendStreamingRequest(channel, "/test.TestService/" + method, part, False);
+            assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, result.status_code, result.status_message);
+            assertRegex("maximum amount of memory", result.status_message);
+        }
+        assertEq((0, 0), server.testUsage());
+    }
+
+    testServerMemoryOfValues() {
+        ProtobufSchema schema = getShapeSchema();
+        TestLimitServer server(schema, <GrpcServerOptions>{"max_request_memory": 1000000});
+        server.registerHandler("Limits", "Call",
+            hash<auto> sub(hash<auto> request, hash<string, string> metadata) { return {}; });
+        Queue usage();
+        # a handler can leave its stream to other code
+        *GrpcServerStream kept;
+        server.registerHandler("Limits", "Chat",
+            sub(GrpcServerStream stream, hash<string, string> metadata) {
+                kept = stream;
+                if (!stream.read(30s)) {
+                    throw "TEST-ERROR", "no message";
+                }
+                usage.push(server.testUsage(1)[1]);
+                # no other message comes; the first one is no longer in use
+                if (stream.read(10ms)) {
+                    throw "TEST-ERROR", "second message";
+                }
+                usage.push(server.testUsage(1)[1]);
+            });
+        int port = startServer(server);
+        on_exit server.shutdown();
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+
+        # one level more than the maximum, with fewer values than the maximum
+        hash<GrpcCallResult> result = sendMessage(channel, "/shape.Limits/Call", nest(101));
+        assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, result.status_code, result.status_message);
+        assertRegex("nested deeper than the maximum of 100 levels", result.status_message);
+
+        # the values of a decoded message need more memory than its data
+        binary large = schema.encode("shape.Shape", {"ints": map $1, xrange(0, 10000)});
+        assertLt(100000, large.size());
+        result = sendMessage(channel, "/shape.Limits/Call", large);
+        assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, result.status_code, result.status_message);
+        assertRegex("maximum amount of memory", result.status_message);
+
+        result = sendStreamingRequest(channel, "/shape.Limits/Chat", GrpcHelper::frameMessage(
+            schema.encode("shape.Shape", {"ints": map $1, xrange(0, 1000)})), False);
+        assertEq(GRPC_STATUS_OK, result.status_code, result.status_message);
+        assertGt(100000, usage.get(30s));
+        assertEq(0, usage.get(30s));
+
+        # the memory of a call that ends while a message is in use
+        kept = NOTHING;
+        server.registerHandler("Limits", "Chat",
+            sub(GrpcServerStream stream, hash<string, string> metadata) {
+                kept = stream;
+                stream.read(30s);
+            });
+        result = sendStreamingRequest(channel, "/shape.Limits/Chat", GrpcHelper::frameMessage(
+            schema.encode("shape.Shape", {"ints": map $1, xrange(0, 1000)})), False);
+        assertEq(GRPC_STATUS_OK, result.status_code, result.status_message);
+        assertEq((0, 0), server.testUsage());
+        assertTrue(exists kept);
+    }
+
+    testServerInboundQueue() {
+        ProtobufSchema schema = getSchema();
+        TestLimitServer server(schema);
+        server.registerHandler("TestService", "BidiStream",
+            sub(GrpcServerStream stream, hash<string, string> metadata) {
+            });
+        int port = startServer(server);
+        on_exit server.shutdown();
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+
+        # the server takes one chunk; the rest waits at the client.  After the call, nothing is taken
+        hash<GrpcCallResult> result = sendStreamingRequest(channel, "/test.TestService/BidiStream",
+            frameRequest(schema, "x"), False);
+        assertEq(GRPC_STATUS_OK, result.status_code, result.status_message);
+        server.testUsage();
+        Queue q = server.inbound;
+        assertEq(1, q.max());
+        assertThrows("GRPC-CANCELLED", "the call has ended", \q.push(), (<00>, 1s));
+
+        # a request that gets no handler thread after it was counted
+        hash<HttpServerAsyncIo::HttpConnectionInfo> info = makeConnectionInfo(sub (Queue queue) {});
+        assertNothing(server.prepareHttpRequest(info));
+        assertEq((1, 0), server.testUsage(1));
+        server.cancelPreparedHttpRequest(info);
+        assertEq((0, 0), server.testUsage());
+    }
+
+    testFlightMessageLimit() {
+        ArrowFlightServer server();
+        int port = server.addInsecurePort("127.0.0.1:0");
+        server.start();
+        on_exit server.shutdown();
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        # the header of a message without the message
+        string path = "/arrow.flight.protocol.FlightService/DoAction";
+        hash<GrpcCallResult> result = sendStreamingRequest(channel, path, <0004000001>);
+        assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, result.status_code, result.status_message);
+        assertRegex("maximum message size of 67108864 bytes", result.status_message);
+        result = sendStreamingRequest(channel, path, <0004000000>);
+        assertNeq(GRPC_STATUS_RESOURCE_EXHAUSTED, result.status_code, result.status_message);
+    }
+
+    #! Returns the options of a call with the given user in its metadata
+    private hash<GrpcCallOptions> callAs(string user) {
+        return <GrpcCallOptions>{"metadata": {"x-user": user}};
+    }
+
+    testServerAuthorize() {
+        ProtobufSchema schema = getSchema();
+        list<string> seen = ();
+        TestLimitServer server(schema, <GrpcServerOptions>{
+            "enable_reflection": True,
+            "authorize": sub (string method, hash<string, string> metadata) {
+                push seen, method;
+                switch (metadata."x-user") {
+                    case "good": return;
+                    case "broken": throw "SOME-ERROR", "text of the server";
+                    case "internal": throw "GRPC-INTERNAL", "text of the server";
+                    case "other": throw "GRPC-PERMISSION-DENIED", "not for you";
+                }
+                throw "GRPC-UNAUTHENTICATED", "invalid credentials";
+            },
+        });
+        int calls = 0;
+        server.registerHandler("TestService", "UnaryCall",
+            hash<auto> sub(hash<auto> request, hash<string, string> metadata) {
+                ++calls;
+                return {"message": "ok"};
+            });
+        code stream_handler = sub(GrpcServerStream stream, hash<string, string> metadata) { ++calls; };
+        server.registerHandler("TestService", "BidiStream", stream_handler);
+        server.registerHandler("TestService", "ClientStream",
+            hash<auto> sub(GrpcServerStream stream, hash<string, string> metadata) { ++calls; return {}; });
+        server.registerHandler("TestService", "ServerStream",
+            sub(hash<auto> request, GrpcServerStream stream, hash<string, string> metadata) { ++calls; });
+        int port = startServer(server);
+        on_exit server.shutdown();
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        GrpcClient client(channel, schema, "TestService");
+
+        assertEq(GRPC_STATUS_OK, client.call("UnaryCall", {}, callAs("good")).status_code);
+        assertEq(1, calls);
+        hash<GrpcCallResult> result = client.call("UnaryCall", {}, callAs("bad"));
+        assertEq(GRPC_STATUS_UNAUTHENTICATED, result.status_code);
+        assertRegex("invalid credentials", result.status_message);
+        assertEq(GRPC_STATUS_PERMISSION_DENIED, client.call("UnaryCall", {}, callAs("other")).status_code);
+        foreach string user in ("broken", "internal") {
+            result = client.call("UnaryCall", {}, callAs(user));
+            assertEq(GRPC_STATUS_INTERNAL, result.status_code);
+            assertNRegex("text of the server|SOME-ERROR", result.status_message);
+        }
+        seen = ();
+        list<string> paths = ("/test.TestService/UnaryCall", "/test.TestService/ServerStream",
+            "/test.TestService/ClientStream", "/test.TestService/BidiStream", "/test.TestService/NoSuchMethod",
+            "/no.Service/Call", "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo");
+        foreach string path in (paths) {
+            # also with data that is no message
+            assertEq(GRPC_STATUS_UNAUTHENTICATED, sendStreamingRequest(channel, path, <0000000002ffff>).status_code,
+                path);
+        }
+        assertEq(paths, seen);
+        assertEq(1, calls);
+        assertEq((0, 0), server.testUsage());
+    }
+
+    #! the server finds a method by the names of its service and itself; the code gets the method's own path
+    testServerAuthorizeMethod() {
+        ProtobufSchema schema = getSchema();
+        list<string> seen = ();
+        TestLimitServer server(schema, <GrpcServerOptions>{
+            "authorize": sub (string method, hash<string, string> metadata) {
+                push seen, method;
+                if (method !~ /^\/public\./) {
+                    throw "GRPC-UNAUTHENTICATED", "invalid credentials";
+                }
+            },
+        });
+        int calls = 0;
+        server.registerHandler("TestService", "UnaryCall",
+            hash<auto> sub(hash<auto> request, hash<string, string> metadata) {
+                ++calls;
+                return {};
+            });
+        int port = startServer(server);
+        on_exit server.shutdown();
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+
+        list<string> paths = ("/public.TestService/UnaryCall", "/TestService/UnaryCall",
+            "/public.test.TestService/UnaryCall", "/test.TestService/UnaryCall/public.x");
+        list<string> expected = ();
+        foreach string path in (paths) {
+            assertEq(GRPC_STATUS_UNAUTHENTICATED, sendStreamingRequest(channel, path, <0000000000>).status_code, path);
+            push expected, "/test.TestService/UnaryCall";
+        }
+        assertEq(expected, seen);
+        assertEq(0, calls);
+        # there is no such method: the path of the request
+        assertEq(GRPC_STATUS_UNIMPLEMENTED,
+            sendStreamingRequest(channel, "/public.Test/Call", <0000000000>).status_code);
+        assertEq("/public.Test/Call", seen.last());
+        assertEq((0, 0), server.testUsage());
+    }
+
+    #! a CONNECT request opens a tunnel, which gRPC does not have: it is refused before its data is taken
+    testServerConnect() {
+        ProtobufSchema schema = getSchema();
+        int calls = 0;
+        TestLimitServer server(schema, <GrpcServerOptions>{
+            "authorize": sub (string method, hash<string, string> metadata) { ++calls; },
+        });
+        server.registerHandler("TestService", "BidiStream",
+            sub(GrpcServerStream stream, hash<string, string> metadata) { ++calls; });
+        int port = startServer(server);
+        on_exit server.shutdown();
+
+        foreach string protocol in ("websocket", "other") {
+            foreach string path in ("/test.TestService/BidiStream", "/no/method") {
+                Socket sock();
+                on_exit sock.close();
+                sock.connect("127.0.0.1:" + port, 10s);
+                sock.send(binary("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") + h2Frame(4, 0, 0, binary()));
+                sock.send(h2Frame(1, 4, 1, h2Headers({
+                    ":method": "CONNECT",
+                    ":protocol": protocol,
+                    ":scheme": "http",
+                    ":path": path,
+                    ":authority": "localhost",
+                })));
+                assertTrue(waitForReset(sock), protocol + " " + path);
+            }
+        }
+        assertEq(0, calls);
+        assertEq((0, 0), server.testUsage());
+
+        # the queue of the tunnel takes nothing after that
+        Queue tunnel = server.tunnel;
+        assertThrows("GRPC-UNIMPLEMENTED", "CONNECT", \tunnel.push(), <00>);
+    }
+
+    #! Returns an int as four bytes, the highest first
+    private static binary encodeInt(int i) {
+        return parse_hex_string(sprintf("%08x", i));
+    }
+
+    #! Returns an HTTP/2 frame
+    private static binary h2Frame(int type, int flags, int stream_id, binary payload) {
+        return encodeInt(payload.size()).substr(1) + encodeInt(type).substr(3)
+            + encodeInt(flags).substr(3) + encodeInt(stream_id) + payload;
+    }
+
+    #! Returns header fields as literals without indexing
+    private static binary h2Headers(hash<string, string> fields) {
+        binary rv = binary();
+        foreach hash<auto> i in (fields.pairIterator()) {
+            rv += <00> + encodeInt(i.key.size()).substr(3) + binary(i.key)
+                + encodeInt(i.value.size()).substr(3) + binary(i.value);
+        }
+        return rv;
+    }
+
+    #! Reads frames until the server resets stream 1; returns False if the connection ends first
+    private static bool waitForReset(Socket sock) {
+        while (True) {
+            binary header = sock.recvBinary(9, 30s);
+            int size = (header[0] << 16) | (header[1] << 8) | header[2];
+            if (size) {
+                sock.recvBinary(size, 30s);
+            }
+            if (header[3] == 3 && header[8] == 1) {
+                return True;
+            }
+            if (header[3] == 7) {
+                return False;
+            }
+        }
+    }
+
+    #! neither the code nor the calls keep a server that is no longer used
+    testServerAuthorizeRelease() {
+        ProtobufSchema schema = getSchema();
+        # also if the code uses the server itself
+        foreach bool refers in (False, True) {
+            Queue deleted();
+            {
+                hash<string, bool> users = {"good": True};
+                *TestLimitServer ref;
+                TestLimitServer server(schema, <GrpcServerOptions>{
+                    "authorize": sub (string method, hash<string, string> metadata) {
+                        if (!users{metadata."x-user"} || (ref && ref.testUsage(1)[0] != 1)) {
+                            throw "GRPC-UNAUTHENTICATED", "invalid credentials";
+                        }
+                    },
+                });
+                if (refers) {
+                    ref = server;
+                }
+                server.deleted = deleted;
+                server.registerHandler("TestService", "UnaryCall",
+                    hash<auto> sub(hash<auto> request, hash<string, string> metadata) { return {"message": "ok"}; });
+                GrpcChannel channel("http://127.0.0.1:" + startServer(server));
+                on_exit channel.shutdown();
+                GrpcClient client(channel, schema, "TestService");
+                assertEq(GRPC_STATUS_OK, client.call("UnaryCall", {}, callAs("good")).status_code);
+                assertEq(GRPC_STATUS_UNAUTHENTICATED, client.call("UnaryCall", {}, callAs("bad")).status_code);
+                server.shutdown();
+            }
+            # neither the code nor a call that was refused keeps the server
+            assertTrue(deleted.get(30s), sprintf("the code uses the server: %y", refers));
+        }
+    }
+
+    #! a call that is not authorized yet holds one chunk of its request
+    testServerAuthorizeFirst() {
+        ProtobufSchema schema = getSchema();
+        Queue entered();
+        Queue go();
+        TestLimitServer server(schema, <GrpcServerOptions>{
+            "max_message_size": 0,
+            "authorize": sub (string method, hash<string, string> metadata) {
+                entered.push(True);
+                go.get(30s);
+                throw "GRPC-UNAUTHENTICATED", "invalid credentials";
+            },
+        });
+        server.registerHandler("TestService", "BidiStream",
+            sub(GrpcServerStream stream, hash<string, string> metadata) {
+            });
+        int port = startServer(server);
+        on_exit server.shutdown();
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+
+        string path = "/test.TestService/BidiStream";
+        HttpClientIo::HttpClientStreamHandle stream = channel.acquireStream();
+        stream.startStreaming("POST", path, GrpcHelper::buildRequestHeaders(path), True);
+        Counter sent(1);
+        int pieces = 0;
+        background sub () {
+            on_exit sent.dec();
+            try {
+                binary piece = binary(strmul("x", 1000000));
+                for (int i = 0; i < 40; ++i) {
+                    stream.sendData(piece, i == 39);
+                    ++pieces;
+                }
+            } catch () {
+                # the server ends the call while the data is sent
+            }
+        }();
+        entered.get(30s);
+        go.push(True);
+        while (True) {
+            auto data = stream.readData(30s);
+            if (!exists data || (data.typeCode() == NT_HASH && (data.error || data.end_stream))) {
+                break;
+            }
+        }
+        assertEq(GRPC_STATUS_UNAUTHENTICATED, GrpcHelper::parseCallStatus(stream.getResponse()).status_code);
+        # the sender does not wait for ever
+        assertEq(0, sent.waitForZero(30s));
+
+        # the connection stays usable
+        background sub () { entered.get(30s); go.push(True); }();
+        assertEq(GRPC_STATUS_UNAUTHENTICATED, sendStreamingRequest(channel, path, <0000000000>).status_code);
+    }
+
+    testServerInvalidRequests() {
+        ProtobufSchema schema = getSchema();
+        TestLimitServer server(schema);
+        int calls = 0;
+        server.registerHandler("TestService", "UnaryCall",
+            hash<auto> sub(hash<auto> request, hash<string, string> metadata) {
+                ++calls;
+                return {"message": request.name ?? ""};
+            });
+        server.registerHandler("TestService", "BidiStream",
+            sub(GrpcServerStream stream, hash<string, string> metadata) {
+                while (stream.read(30s)) {
+                    ++calls;
+                }
+            });
+        int port = startServer(server);
+        on_exit server.shutdown();
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+
+        binary valid = frameRequest(schema, "x");
+        foreach string path in ("/test.TestService/UnaryCall", "/test.TestService/BidiStream") {
+            # a field that ends early
+            assertEq(GRPC_STATUS_INVALID_ARGUMENT,
+                sendStreamingRequest(channel, path, <00000000020aff>).status_code, path);
+            # a length with more bytes than the decoder accepts
+            assertEq(GRPC_STATUS_INVALID_ARGUMENT,
+                sendStreamingRequest(channel, path, <00000000070a808080808000>).status_code, path);
+            # a compressed message
+            assertEq(GRPC_STATUS_UNIMPLEMENTED,
+                sendStreamingRequest(channel, path, <01> + valid.substr(1)).status_code, path);
+        }
+        assertEq(0, calls);
+        # more than one message for a unary call
+        assertEq(GRPC_STATUS_INVALID_ARGUMENT,
+            sendStreamingRequest(channel, "/test.TestService/UnaryCall", valid + valid).status_code);
+        assertEq(0, calls);
+        # a request without a message, as before
+        hash<GrpcCallResult> result;
+        result = sendStreamingRequest(channel, "/test.TestService/UnaryCall", binary());
+        assertEq(GRPC_STATUS_OK, result.status_code, result.status_message);
+        assertEq(1, calls);
+        assertEq((0, 0), server.testUsage());
     }
 
     testServerBodyTooLargeUnary() {
@@ -366,11 +1484,11 @@ public class GrpcLimitsTest inherits QUnit::Test {
     testServerBodyTooLargeStream() {
         ProtobufSchema schema = getSchema();
         Socket listener();
-        listener.bind("localhost:0");
+        listener.bind("127.0.0.1:0");
         listener.listen();
         on_exit listener.close();
         Socket sock();
-        sock.connect("localhost:" + listener.getPort());
+        sock.connect("127.0.0.1:" + listener.getPort());
         on_exit sock.close();
 
         Queue q();
@@ -387,6 +1505,13 @@ public class GrpcLimitsTest inherits QUnit::Test {
         assertThrows("HTTP-BODY-TOO-LARGE", \stream.read(), (5s,));
         assertTrue(stream.readsDone());
         assertNothing(stream.read(1s));
+
+        # after an error in the data, no more is taken
+        Queue q2();
+        GrpcServerStream stream2(async_stream, q2, schema, "test.SimpleRequest", "test.SimpleResponse", {}, 100);
+        q2.push(frameRequest(schema, strmul("x", 200)));
+        assertThrows("GRPC-RESOURCE-EXHAUSTED", \stream2.read(), (5s,));
+        assertThrows("GRPC-RESOURCE-EXHAUSTED", \q2.push(), (<00>,));
     }
 
     testServerStatusMapping() {
@@ -435,11 +1560,11 @@ public class GrpcLimitsTest inherits QUnit::Test {
     }
 
     testClientChannelOptions() {
-        GrpcChannel channel("http://localhost:1");
+        GrpcChannel channel("http://127.0.0.1:1");
         on_exit channel.shutdown();
         assertEq(0, channel.getMaxMessageSize());
 
-        GrpcChannel limited("http://localhost:1", <GrpcChannelOptions>{"max_message_size": 123});
+        GrpcChannel limited("http://127.0.0.1:1", <GrpcChannelOptions>{"max_message_size": 123});
         on_exit limited.shutdown();
         assertEq(123, limited.getMaxMessageSize());
     }
@@ -450,7 +1575,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
         int port = startSizedResponseServer(server);
         on_exit server.shutdown();
 
-        GrpcChannel channel("http://localhost:" + port, <GrpcChannelOptions>{"max_response_body_size": 100});
+        GrpcChannel channel("http://127.0.0.1:" + port, <GrpcChannelOptions>{"max_response_body_size": 100});
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
@@ -475,7 +1600,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
         int port = startSizedResponseServer(server);
         on_exit server.shutdown();
 
-        GrpcChannel channel("http://localhost:" + port, <GrpcChannelOptions>{"max_message_size": 50});
+        GrpcChannel channel("http://127.0.0.1:" + port, <GrpcChannelOptions>{"max_message_size": 50});
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
@@ -497,7 +1622,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
         int port = startSizedResponseServer(server);
         on_exit server.shutdown();
 
-        GrpcChannel channel("http://localhost:" + port, <GrpcChannelOptions>{"max_message_size": 50});
+        GrpcChannel channel("http://127.0.0.1:" + port, <GrpcChannelOptions>{"max_message_size": 50});
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
@@ -533,7 +1658,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
         int port = startSizedResponseServer(server);
         on_exit server.shutdown();
 
-        GrpcChannel channel("http://localhost:" + port, <GrpcChannelOptions>{"max_message_size": 50});
+        GrpcChannel channel("http://127.0.0.1:" + port, <GrpcChannelOptions>{"max_message_size": 50});
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
@@ -575,7 +1700,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
         int port = startSizedResponseServer(server);
         on_exit server.shutdown();
 
-        GrpcChannel channel("http://localhost:" + port);
+        GrpcChannel channel("http://127.0.0.1:" + port);
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
@@ -603,7 +1728,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
         on_exit server.shutdown();
 
         string proto = ReadOnlyFile::readTextFile(test_dir + "/test.proto");
-        GrpcDataProvider::GrpcConnection conn("limits", "size limits", "grpc://localhost:" + port, {}, {
+        GrpcDataProvider::GrpcConnection conn("limits", "size limits", "grpc://127.0.0.1:" + port, {}, {
             "proto_content": proto,
             "max_message_size": 50,
             "max_response_body_size": 1000,
@@ -616,7 +1741,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
         GrpcClient client(channel, schema, "TestService");
         assertEq(GRPC_STATUS_RESOURCE_EXHAUSTED, client.call("UnaryCall", {"id": 49}).status_code);
 
-        GrpcDataProvider::GrpcConnection body_conn("limits", "size limits", "grpc://localhost:" + port, {}, {
+        GrpcDataProvider::GrpcConnection body_conn("limits", "size limits", "grpc://127.0.0.1:" + port, {}, {
             "max_response_body_size": 100,
         });
         GrpcChannel body_channel = body_conn.get();
@@ -648,7 +1773,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
 
         string proto = ReadOnlyFile::readTextFile(test_dir + "/test.proto");
         GrpcDataProvider::GrpcDataProvider provider({
-            "url": "http://localhost:" + port,
+            "url": "http://127.0.0.1:" + port,
             "proto_content": proto,
             "max_response_body_size": 100,
         });
@@ -664,7 +1789,7 @@ public class GrpcLimitsTest inherits QUnit::Test {
 
         # no limits by default
         GrpcDataProvider::GrpcDataProvider unlimited({
-            "url": "http://localhost:" + port,
+            "url": "http://127.0.0.1:" + port,
             "proto_content": proto,
         });
         method = unlimited.getChildProvider("TestService").getChildProvider("UnaryCall");
@@ -672,13 +1797,14 @@ public class GrpcLimitsTest inherits QUnit::Test {
     }
 
     #! Makes the HttpConnectionInfo of a streaming body dispatch whose body queue is filled by @a fill
+    /** In another thread, as the I/O thread does it: the queue holds one entry */
     private hash<HttpServerAsyncIo::HttpConnectionInfo> makeConnectionInfo(code fill) {
         return <HttpServerAsyncIo::HttpConnectionInfo>{
             "header_info": {
                 "http2": True,
                 "stream_id": 1,
                 "body_streaming": True,
-                "register_body_queue": sub (Queue q) { fill(q); },
+                "register_body_queue": sub (Queue q) { background fill(q); },
             },
         };
     }

@@ -25,13 +25,13 @@
 %modern
 
 %requires protobuf
-%requires grpc
+%requires grpc >= 1.0.1
 %requires AsyncSocketIo
 %requires HttpServerAsyncIo
-%requires(reexport) GrpcUtil
+%requires(reexport) GrpcUtil >= 1.2
 
 module GrpcServerUtil {
-    version = "1.1";
+    version = "1.2";
     desc = "Qore gRPC server module";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-grpc";
@@ -162,6 +162,15 @@ GrpcChannel channel("https://localhost:" + port);
 */
 
 /** @page grpcserverutilreleasenotes GrpcServerUtil Release Notes
+
+    @section grpcserverutil_v1_2 GrpcServerUtil Module Version 1.2
+    - <b>\c max_message_size</b>: request messages are limited to 4 MiB by default (64 MiB for an
+      @ref Grpc::ArrowFlightServer "ArrowFlightServer")
+    - request messages are also limited in their number of values and nesting, and calls in their number and in the
+      memory of their requests; the server options \c max_message_values, \c max_concurrent_calls and
+      \c max_request_memory set the limits
+    - the \c authorize server option authorizes calls before their messages are decoded
+    - request messages that are compressed or not valid fail with \c UNIMPLEMENTED and \c INVALID_ARGUMENT
 
     @section grpcserverutil_v1_1 GrpcServerUtil Module Version 1.1
     - @ref grpcserverutil_handler_errors "Handler exceptions" now map all gRPC error names to their corresponding

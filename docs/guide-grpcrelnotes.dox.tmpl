@@ -4,6 +4,18 @@
 
     @tableofcontents
 
+    @section grpc_v1_0_1 grpc Module Version 1.0.1
+    - <b>\c max_message_size</b>: a server refuses a request message of more than 4 MiB (64 MiB for an
+      @ref Grpc::ArrowFlightServer "ArrowFlightServer") unless this server option allows larger ones; before, there was
+      no limit by default
+    - \c max_message_values, \c max_concurrent_calls and \c max_request_memory: new server options that limit the
+      number of values of a request message (default 1,000,000), the number of calls at the same time (default 1000) and
+      the memory for the requests of all calls (default 1 GiB); see @ref grpclimitsguide
+    - \c authorize: a new server option for code that is called for each call before its messages are decoded, also for
+      reflection; see @ref grpclimitsauthorize
+    - a compressed request message fails with \c UNIMPLEMENTED, and a complete request message that cannot be decoded or
+      a unary request with more than one message with \c INVALID_ARGUMENT, in all kinds of calls
+
     @section grpc_v1_0 grpc Module Version 1.0
     - initial release
     - a connection that a host lends to restricted code creates its data provider, channels and pings from the members
