@@ -67,7 +67,11 @@ class RawServer {
     }
 
     send(int type, int flags, int stream_id, binary payload = binary()) {
-        sock.send(parse_hex_string(sprintf("%06x%02x%02x%08x", payload.size(), type, flags, stream_id)) + payload);
+        sock.send(frame(type, flags, stream_id, payload));
+    }
+
+    static binary frame(int type, int flags, int stream_id, binary payload = binary()) {
+        return parse_hex_string(sprintf("%06x%02x%02x%08x", payload.size(), type, flags, stream_id)) + payload;
     }
 
     #! Returns the next frame; SETTINGS and PING frames are acknowledged
@@ -105,6 +109,102 @@ class RawServer {
     }
 }
 
+#! A cleartext HTTP/2 client whose frames are sent by the test
+class RawClient {
+    private {
+        Socket sock();
+    }
+
+    #! Connects and exchanges the SETTINGS
+    constructor(int port) {
+        sock.connect("127.0.0.1:" + port, Guard);
+        sock.send(binary("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") + RawServer::frame(RawServer::FrameSettings, 0, 0));
+        sync();
+    }
+
+    close() {
+        sock.close();
+    }
+
+    #! Sends the headers of a call and the reset of its stream at once
+    sendResetCall(string path) {
+        # RFC 9113, section 7: CANCEL
+        sock.send(RawServer::frame(RawServer::FrameHeaders, RawServer::FlagEndHeaders, 1,
+                RawServer::field(":method", "POST") + RawServer::field(":scheme", "http")
+                + RawServer::field(":path", path) + RawServer::field(":authority", "127.0.0.1")
+                + RawServer::field("content-type", "application/grpc+proto") + RawServer::field("te", "trailers"))
+            + RawServer::frame(RawServer::FrameRstStream, 0, 1, <00000008>));
+    }
+
+    #! Returns after the server has processed the frames sent before
+    sync() {
+        # the second PING is read after the server has processed what it read with the first one
+        for (int i = 0; i < 2; ++i) {
+            sock.send(RawServer::frame(RawServer::FramePing, 0, 0, <0000000000000000>));
+            while (True) {
+                binary hdr = sock.recvBinary(9, Guard);
+                int len = (get_byte(hdr, 0) << 16) | (get_byte(hdr, 1) << 8) | get_byte(hdr, 2);
+                if (len) {
+                    sock.recvBinary(len, Guard);
+                }
+                if (get_byte(hdr, 3) == RawServer::FramePing && (get_byte(hdr, 4) & RawServer::FlagAck)) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#! An Arrow Flight client whose streaming calls go on only after the server's handler has started
+class HandlerFirstFlightClient inherits ArrowFlightClient {
+    constructor(GrpcChannel channel, Queue starts) : ArrowFlightClient(channel) {
+        m_client = new HandlerFirstClient(channel, FlightProto::get(), "arrow.flight.protocol.FlightService", starts);
+    }
+}
+
+#! A data provider for a method whose streaming calls go on only after the server's handler has started
+class HandlerFirstMethodProvider inherits GrpcDataProvider::GrpcMethodDataProvider {
+    private {
+        Queue m_starts;
+    }
+
+    constructor(GrpcChannel channel, ProtobufSchema schema, hash<ProtobufServiceInfo> service_info,
+            hash<ProtobufMethodInfo> method_info, Queue starts)
+            : GrpcDataProvider::GrpcMethodDataProvider(channel, schema, service_info, method_info) {
+        m_starts = starts;
+    }
+
+    private hash<auto> doClientStreamingCall(GrpcClient client, auto req, *hash<GrpcCallOptions> call_opts) {
+        return GrpcDataProvider::GrpcMethodDataProvider::doClientStreamingCall(getClient(), req, call_opts);
+    }
+
+    private list<hash<auto>> doBidiStreamingCall(GrpcClient client, auto req, *hash<GrpcCallOptions> call_opts) {
+        return GrpcDataProvider::GrpcMethodDataProvider::doBidiStreamingCall(getClient(), req, call_opts);
+    }
+
+    private GrpcClient getClient() {
+        return new HandlerFirstClient(channel, schema, service_info.name, m_starts);
+    }
+}
+
+#! A client whose streaming calls go on only after the server's handler has started
+class HandlerFirstClient inherits GrpcClient {
+    private {
+        Queue m_starts;
+    }
+
+    constructor(GrpcChannel channel, ProtobufSchema schema, string service, Queue starts)
+            : GrpcClient(channel, schema, service) {
+        m_starts = starts;
+    }
+
+    GrpcClientStream clientStream(string method, *hash<GrpcCallOptions> opts) {
+        GrpcClientStream stream = GrpcClient::clientStream(method, opts);
+        m_starts.get(Guard);
+        return stream;
+    }
+}
+
 public class GrpcFailedSourceTest inherits QUnit::Test {
     private {
         ProtobufSchema schema;
@@ -115,6 +215,9 @@ public class GrpcFailedSourceTest inherits QUnit::Test {
 
         #! the names received in a call and how its messages ended: "complete" or the error
         Queue ends();
+
+        #! the name of the method for each handler that has started
+        Queue starts();
 
         #! an entry for each message received
         Queue messages();
@@ -143,15 +246,18 @@ public class GrpcFailedSourceTest inherits QUnit::Test {
             addTestCase(method + ": a batch that cannot be converted", \flightTest(), method);
             addTestCase(method + ": a failed batch is replaced or left out", \flightRecoverTest(), method);
             addTestCase(method + ": a first message that cannot be encoded", \flightDescriptorTest(), method);
+            addTestCase(method + ": a call that is reset before its handler starts", \flightResetTest(), method);
         }
 
         server = new GrpcServer(schema);
         server.registerHandler("TestService", "ClientStream",
             hash<auto> sub(GrpcServerStream stream, hash<string, string> metadata) {
+                starts.push("ClientStream");
                 return {"message": receive(stream)};
             });
         server.registerHandler("TestService", "BidiStream",
             sub(GrpcServerStream stream, hash<string, string> metadata) {
+                starts.push("BidiStream");
                 stream.write({"message": receive(stream)});
             });
         port = server.addInsecurePort("localhost:0");
@@ -161,10 +267,12 @@ public class GrpcFailedSourceTest inherits QUnit::Test {
         flight_server = new GrpcServer(FlightProto::get());
         flight_server.registerHandler("FlightService", "DoPut",
             hash<auto> sub(GrpcServerStream stream, hash<string, string> metadata) {
+                starts.push("DoPut");
                 return {"app_metadata": binary(receiveBatches(stream))};
             });
         flight_server.registerHandler("FlightService", "DoExchange",
             sub(GrpcServerStream stream, hash<string, string> metadata) {
+                starts.push("DoExchange");
                 stream.write({"app_metadata": binary(receiveBatches(stream))});
             });
         flight_port = flight_server.addInsecurePort("localhost:0");
@@ -218,6 +326,7 @@ public class GrpcFailedSourceTest inherits QUnit::Test {
         GrpcClientStream stream = method == "BidiStream" ? client.bidiStream(method) : client.clientStream(method);
         stream.write({"name": "first"});
         assertEq("first", messages.get(Guard));
+        assertEq(method, starts.get(Guard));
         return stream;
     }
 
@@ -279,12 +388,12 @@ public class GrpcFailedSourceTest inherits QUnit::Test {
     }
 
     providerTest(string method) {
-        GrpcDataProvider::GrpcDataProvider provider({
-            "url": "http://localhost:" + port,
-            "schema": schema,
-        });
-        on_exit delete provider;
-        AbstractDataProvider call = provider.getChildProvider("TestService").getChildProvider(method);
+        GrpcChannel channel = getChannel();
+        on_exit channel.shutdown();
+        hash<ProtobufServiceInfo> service = (select schema.services(), $1.name =~ /(^|\.)TestService$/)[0];
+        hash<ProtobufMethodInfo> info = (select service.methods, $1.name == method)[0];
+        # a call that is reset before its handler starts has no handler (see flightResetTest())
+        HandlerFirstMethodProvider call(channel, schema, service, info, starts);
         assertThrows("ENCODING-CONVERSION-ERROR", sub () {
             call.doRequest({
                 "messages": (
@@ -338,6 +447,7 @@ public class GrpcFailedSourceTest inherits QUnit::Test {
         HttpClientIo::HttpClientStreamHandle handle;
         GrpcClientStream stream = openLimited(mgr, "http://localhost:" + port, method, \handle);
         assertEq("first", messages.get(Guard));
+        assertEq(method, starts.get(Guard));
         # the data stays in the client, as when the server grants no credit
         call_function("dbg_http2_hold_stream_data", handle.getStreamId());
         on_exit call_function("dbg_http2_release_stream_data");
@@ -432,6 +542,7 @@ public class GrpcFailedSourceTest inherits QUnit::Test {
         writer.write(({"id": 1},));
         assertEq("schema", messages.get(Guard));
         assertEq("batch", messages.get(Guard));
+        assertEq(method, starts.get(Guard));
         return writer;
     }
 
@@ -485,7 +596,8 @@ public class GrpcFailedSourceTest inherits QUnit::Test {
         on_exit channel.shutdown();
         # the connection stays open: another call uses it
         object writer = openFlight(channel, method);
-        ArrowFlightClient client(channel);
+        # a call that is reset before its handler starts has no handler (see flightResetTest())
+        HandlerFirstFlightClient client(channel, starts);
         ArrowSchema flight_schema(({"name": "id", "type": "int64"},));
         assertThrows("PROTOBUF-FIELD-ERROR", sub () {
             if (method == "DoPut") {
@@ -497,5 +609,22 @@ public class GrpcFailedSourceTest inherits QUnit::Test {
         assertEq("0 HTTP-BODY-INCOMPLETE", ends.get(Guard));
         assertEq(GRPC_STATUS_OK, writer.finish().status_code);
         assertEq("1 complete", ends.get(Guard));
+    }
+
+    #! no handler is started for a call whose reset arrives with its headers, and the server goes on
+    flightResetTest(string method) {
+        RawClient raw(flight_port);
+        on_exit raw.close();
+        raw.sendResetCall("/arrow.flight.protocol.FlightService/" + method);
+        raw.sync();
+
+        GrpcChannel channel = getFlightChannel();
+        on_exit channel.shutdown();
+        # openFlight() takes the start of its own handler
+        object writer = openFlight(channel, method);
+        assertEq(GRPC_STATUS_OK, writer.finish().status_code);
+        assertEq("1 complete", ends.get(Guard));
+        assertEq(0, starts.size(), "no handler has started for the call that was reset");
+        assertEq(0, ends.size(), "no handler has ended for the call that was reset");
     }
 }
