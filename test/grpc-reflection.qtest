@@ -20,6 +20,13 @@
 
 %exec-class GrpcReflectionTest
 
+#! A reflection service whose calls end after five seconds
+class ShortReflectionService inherits GrpcReflectionService {
+    constructor(ProtobufSchema schema) : GrpcReflectionService(schema) {
+        m_max_call_time = 5000;
+    }
+}
+
 public class GrpcReflectionTest inherits QUnit::Test {
     private {
         string test_dir;
@@ -49,6 +56,7 @@ public class GrpcReflectionTest inherits QUnit::Test {
             \testDefaultRequestIsListServices());
         addTestCase("reflection service multiple requests on one stream",
             \testMultipleRequests());
+        addTestCase("reflection service ends a call that takes too long", \testLongCall());
         addTestCase("end-to-end schema discovery and RPC", \testEndToEndDiscovery());
         addTestCase("reflection includes reflection service in listing",
             \testReflectionServiceInListing());
@@ -380,6 +388,28 @@ public class GrpcReflectionTest inherits QUnit::Test {
 
         stream.writesDone();
         stream.finish();
+    }
+
+    testLongCall() {
+        assertEq(120000, GrpcReflectionService::MaxCallTime);
+        ProtobufSchema schema(test_dir, "test.proto");
+        ShortReflectionService reflection(schema);
+        GrpcServer server(reflection.getCombinedSchema());
+        reflection.registerHandlers(server);
+        int port = server.addInsecurePort("127.0.0.1:0");
+        server.start();
+        on_exit server.shutdown();
+
+        GrpcChannel channel("http://127.0.0.1:" + port);
+        on_exit channel.shutdown();
+        ProtobufSchema refl_schema(GrpcReflectionClient::ReflectionProto);
+        GrpcClient client(channel, refl_schema, "ServerReflection");
+        GrpcClientStream stream = client.bidiStream("ServerReflectionInfo");
+        # a client that keeps the call open is answered, and then the server ends the call
+        stream.write({"list_services": ""});
+        assertTrue(stream.read().hasKey("list_services_response"));
+        assertNothing(stream.read());
+        assertEq(GRPC_STATUS_DEADLINE_EXCEEDED, stream.finish().status_code);
     }
 
     testEndToEndDiscovery() {

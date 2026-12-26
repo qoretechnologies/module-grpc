@@ -718,6 +718,13 @@ public class GrpcTest inherits QUnit::Test {
         assertEq(3600000, GrpcHelper::parseTimeout("1H"), "1 hour");
         assertNothing(GrpcHelper::parseTimeout(""), "empty string");
         assertNothing(GrpcHelper::parseTimeout("X"), "invalid unit");
+        map assertNothing(GrpcHelper::parseTimeout($1), $1), ("abcS", "-5S", "5.5S", "5 S", "S");
+        # a deadline that has passed is sent as one
+        assertEq("0m", GrpcHelper::formatTimeout(-5));
+        # more digits than gRPC allows
+        assertEq(999999999999 * 3600000, GrpcHelper::parseTimeout("999999999999H"));
+        assertEq(999999999999 * 3600000, GrpcHelper::parseTimeout("9000000000000H"));
+        assertEq(999999999999, GrpcHelper::parseTimeout(strmul("9", 100) + "m"));
     }
 
     testBuildRequestHeaders() {

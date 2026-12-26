@@ -4,7 +4,7 @@ project(qore-grpc-module)
 
 set(VERSION_MAJOR 1)
 set(VERSION_MINOR 0)
-set(VERSION_PATCH 0)
+set(VERSION_PATCH 1)
 
 set(PROJECT_VERSION "${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}")
 
@@ -162,6 +162,7 @@ endif()
 # gRPC types QPP (hashdecls, constants — no ProtobufSchema, which is in the built-in protobuf module)
 set(QPP_SRC
     src/qc_grpc_types.qpp
+    src/QC_GrpcMessageLimit.qpp
 )
 
 set(CPP_SRC

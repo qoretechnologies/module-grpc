@@ -1,0 +1,378 @@
+/* -*- mode: c++; indent-tabs-mode: nil -*- */
+/** @file QC_GrpcMessageLimit.qpp defines the GrpcMessageLimit class */
+/*
+    Qore grpc module
+
+    Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+#include "grpc-module.h"
+#include "GrpcMessageShape.h"
+
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+// Private data of the GrpcMessageLimit class
+class QoreGrpcMessageLimit : public AbstractPrivateData {
+public:
+    GrpcMessageShape shape;
+    // the indexes of the types by their full names
+    std::unordered_map<std::string, int> indexes;
+    int64 max_values = 0;
+    int max_depth = 0;
+
+    // Returns the index of a type, which is added if it is not known; the name can begin with a dot
+    int getType(const std::string& name) {
+        auto rc = indexes.emplace(name[0] == '.' ? name.substr(1) : name, static_cast<int>(shape.types.size()));
+        if (rc.second) {
+            shape.types.emplace_back();
+            defined.push_back(false);
+        }
+        return rc.first->second;
+    }
+
+    // Reads a serialized FileDescriptorProto; returns false if it is not valid
+    bool addFile(const unsigned char* p, size_t size) {
+        std::string package;
+        editions = false;
+        // the package can follow the messages
+        if (!forEachField(p, p + size, [&](uint32_t number, uint64_t, const char* s, size_t len) -> bool {
+            if (number == 2 && s) {
+                package.assign(s, len);
+            } else if (number == 12 && s) {
+                editions = std::string(s, len) == "editions";
+            }
+            return true;
+        })) {
+            return false;
+        }
+        if (!package.empty()) {
+            package += '.';
+        }
+        return forEachField(p, p + size, [&](uint32_t number, uint64_t, const char* s, size_t len) -> bool {
+            if (number == 4 && s) {
+                return addMessage(package, s, len);
+            }
+            return number != 7 || !s || addExtension(s, len);
+        });
+    }
+
+    // Resolves the maps, when all files have been read; returns the name of a type without a definition or nullptr
+    const char* finish() {
+        for (const auto& i : indexes) {
+            if (!defined[i.second]) {
+                return i.first.c_str();
+            }
+        }
+        for (GrpcMessageShape::Type& t : shape.types) {
+            for (auto& i : t.fields) {
+                GrpcMessageShape::Field& f = i.second;
+                if (f.kind == GrpcMessageShape::MESSAGE && map_entries.count(f.type)) {
+                    // the value of the entry
+                    const auto& entry = shape.types[f.type].fields;
+                    auto v = entry.find(2);
+                    f.kind = GrpcMessageShape::MAP;
+                    f.type = v != entry.end() && v->second.kind == GrpcMessageShape::MESSAGE ? v->second.type : -1;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+private:
+    // the types whose definitions were read, by index
+    std::vector<bool> defined;
+    // the types of the entries of maps
+    std::set<int> map_entries;
+    // if the file that is read uses editions, where a feature decides if a message is encoded as a group
+    bool editions = false;
+
+    // Calls the function with the number of each field, its value and, for one with a length, the data
+    template <typename F>
+    static bool forEachField(const unsigned char* p, const unsigned char* end, F&& f) {
+        while (p < end) {
+            uint32_t tag;
+            uint64_t v = 0;
+            if (!GrpcMessageShape::readTag(p, end, tag)) {
+                return false;
+            }
+            const char* s = nullptr;
+            switch (tag & 7) {
+                case 0:
+                    if (!GrpcMessageShape::readVarint(p, end, v)) {
+                        return false;
+                    }
+                    break;
+                case 1:
+                case 5: {
+                    size_t len = (tag & 7) == 1 ? 8 : 4;
+                    if (static_cast<size_t>(end - p) < len) {
+                        return false;
+                    }
+                    p += len;
+                    break;
+                }
+                case 2:
+                    if (!GrpcMessageShape::readVarint(p, end, v) || v > static_cast<uint64_t>(end - p)) {
+                        return false;
+                    }
+                    s = reinterpret_cast<const char*>(p);
+                    p += v;
+                    break;
+                case 3:
+                    // the value of a custom option can be a group
+                    if (!GrpcMessageShape::skipGroup(p, end, tag >> 3)) {
+                        return false;
+                    }
+                    continue;
+                default:
+                    return false;
+            }
+            if (!f(tag >> 3, v, s, s ? static_cast<size_t>(v) : 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    template <typename F>
+    static bool forEachField(const char* s, size_t len, F&& f) {
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(s);
+        return forEachField(p, p + len, std::forward<F>(f));
+    }
+
+    // The maximum number of levels of nested types; protobuf cannot parse a serialized descriptor with more
+    static constexpr int MaxTypeLevels = 100;
+
+    // Reads a DescriptorProto
+    bool addMessage(const std::string& scope, const char* s, size_t len, int levels = MaxTypeLevels) {
+        if (levels <= 0) {
+            return false;
+        }
+        std::string name;
+        if (!forEachField(s, len, [&](uint32_t number, uint64_t, const char* v, size_t vlen) -> bool {
+            if (number == 1 && v) {
+                name.assign(v, vlen);
+            }
+            return true;
+        }) || name.empty()) {
+            return false;
+        }
+        name = scope + name;
+        int type = getType(name);
+        if (defined[type]) {
+            // the file was given twice
+            return true;
+        }
+        defined[type] = true;
+        name += '.';
+        return forEachField(s, len, [&](uint32_t number, uint64_t, const char* v, size_t vlen) -> bool {
+            if (!v) {
+                return true;
+            }
+            switch (number) {
+                case 2:
+                    if (!addField(type, v, vlen)) {
+                        return false;
+                    }
+                    ++shape.types[type].num_fields;
+                    return true;
+                case 3:
+                    return addMessage(name, v, vlen, levels - 1);
+                case 6:
+                    return addExtension(v, vlen);
+                case 7:
+                    // MessageOptions
+                    return forEachField(v, vlen, [&](uint32_t option, uint64_t value, const char* o, size_t) -> bool {
+                        if (!o && value && option == 1) {
+                            shape.types[type].message_set = true;
+                        } else if (!o && value && option == 7) {
+                            map_entries.insert(type);
+                        }
+                        return true;
+                    });
+            }
+            return true;
+        });
+    }
+
+    // Reads a FieldDescriptorProto of an extension
+    bool addExtension(const char* s, size_t len) {
+        std::string extendee;
+        return forEachField(s, len, [&](uint32_t number, uint64_t, const char* v, size_t vlen) -> bool {
+            if (number == 2 && v) {
+                extendee.assign(v, vlen);
+            }
+            return true;
+        }) && !extendee.empty() && addField(getType(extendee), s, len, true);
+    }
+
+    // Reads a FieldDescriptorProto of a type
+    bool addField(int type, const char* s, size_t len, bool extension = false) {
+        uint64_t number = 0, ftype = 0;
+        std::string type_name;
+        if (!forEachField(s, len, [&](uint32_t n, uint64_t value, const char* v, size_t vlen) -> bool {
+            if (n == 3 && !v) {
+                number = value;
+            } else if (n == 5 && !v) {
+                ftype = value;
+            } else if (n == 6 && v) {
+                type_name.assign(v, vlen);
+            }
+            return true;
+        }) || !number || number > UINT32_MAX) {
+            return false;
+        }
+        GrpcMessageShape::Field f;
+        f.extension = extension;
+        // FieldDescriptorProto.Type
+        switch (ftype) {
+            // double, fixed64, sfixed64
+            case 1: case 6: case 16:
+                f.kind = GrpcMessageShape::FIXED64;
+                break;
+            // float, fixed32, sfixed32
+            case 2: case 7: case 15:
+                f.kind = GrpcMessageShape::FIXED32;
+                break;
+            // string, bytes
+            case 9: case 12:
+                f.kind = GrpcMessageShape::BYTES;
+                break;
+            // group, message
+            case 10: case 11:
+                if (type_name.empty()) {
+                    return false;
+                }
+                f.kind = GrpcMessageShape::MESSAGE;
+                f.type = getType(type_name);
+                f.with_length = editions || ftype == 11;
+                f.as_group = editions || ftype == 10;
+                break;
+            // int64, uint64, int32, bool, uint32, enum, sint32, sint64
+            case 3: case 4: case 5: case 8: case 13: case 14: case 17: case 18:
+                f.kind = GrpcMessageShape::VARINT;
+                break;
+            default:
+                return false;
+        }
+        shape.types[type].fields[static_cast<uint32_t>(number)] = f;
+        return true;
+    }
+};
+
+//! Limits the number of values and the depth of protobuf messages before they are decoded
+/** A small message can be decoded to a large amount of data: a decoded message has a value for each field of its type,
+    also for those that are missing in the serialized data.  An object of this class counts the values that a message is
+    decoded to without decoding it.  The object does not change after its creation, so any number of threads can use it
+    at the same time.
+
+    @par Example:
+    @code{.py}
+GrpcMessageLimit limit(schema.serializeFileDescriptors(), 1000000, 100);
+int values = limit.check("pkg.Item", data);
+    @endcode
+
+    @since %grpc 1.0.1
+*/
+qclass GrpcMessageLimit [arg=QoreGrpcMessageLimit* limit; ns=Qore::Grpc];
+
+//! Creates the object for the message types of a schema
+/** @param files the serialized file descriptors of the schema, as returned by
+    @ref Qore::Protobuf::ProtobufSchema::serializeFileDescriptors() "ProtobufSchema::serializeFileDescriptors()"
+    @param max_values the maximum number of values of a message; <= 0 means no limit
+    @param max_depth the maximum depth of nested messages, the message itself included
+
+    @throw GRPC-MESSAGE-LIMIT-ERROR a descriptor is not valid, a message type has no definition, or \a max_depth is
+    not from 1 to 1000
+*/
+GrpcMessageLimit::constructor(list<binary> files, int max_values, int max_depth) {
+    if (max_depth < 1 || max_depth > 1000) {
+        xsink->raiseException("GRPC-MESSAGE-LIMIT-ERROR", "the maximum depth must be from 1 to 1000; got " QLLD,
+            max_depth);
+        return;
+    }
+    ReferenceHolder<QoreGrpcMessageLimit> l(new QoreGrpcMessageLimit, xsink);
+    l->max_values = max_values;
+    l->max_depth = static_cast<int>(max_depth);
+
+    ConstListIterator li(files);
+    while (li.next()) {
+        const BinaryNode* b = li.getValue().get<const BinaryNode>();
+        if (!l->addFile(static_cast<const unsigned char*>(b->getPtr()), b->size())) {
+            xsink->raiseException("GRPC-MESSAGE-LIMIT-ERROR", "file descriptor %d is not valid",
+                static_cast<int>(li.index()));
+            return;
+        }
+    }
+    if (const char* name = l->finish()) {
+        xsink->raiseException("GRPC-MESSAGE-LIMIT-ERROR", "message type '%s' has no definition", name);
+        return;
+    }
+    self->setPrivate(CID_GRPCMESSAGELIMIT, l.release());
+}
+
+//! Not supported
+/** @throw GRPC-MESSAGE-LIMIT-ERROR objects of this class cannot be copied
+*/
+GrpcMessageLimit::copy() {
+    xsink->raiseException("GRPC-MESSAGE-LIMIT-ERROR", "GrpcMessageLimit objects cannot be copied");
+}
+
+//! Checks a serialized message
+/** Data that is not well-formed is refused, as decoding it could build many values before the decoder reports the
+    error.  An item of a message with the option \c message_set_wire_format can have only a number and a message.
+
+    @param type the full name of the message type
+    @param data the serialized message, without its gRPC frame header
+
+    @return the number of values that the message is decoded to: one for each message, for each field of its type and
+    for each value in the data
+
+    @throw GRPC-INVALID-ARGUMENT the data is not a well-formed message
+    @throw GRPC-RESOURCE-EXHAUSTED the message has more values, or is nested deeper, than allowed
+    @throw GRPC-MESSAGE-LIMIT-ERROR the schema has no such type
+*/
+int GrpcMessageLimit::check(string type, binary data) {
+    auto i = limit->indexes.find(type->c_str());
+    if (i == limit->indexes.end()) {
+        return xsink->raiseException("GRPC-MESSAGE-LIMIT-ERROR", "message type '%s' is not known", type->c_str());
+    }
+    int64_t values;
+    switch (limit->shape.count(static_cast<const unsigned char*>(data->getPtr()), data->size(), i->second,
+            limit->max_values, limit->max_depth, values)) {
+        case GrpcMessageShape::TOO_MANY:
+            return xsink->raiseException("GRPC-RESOURCE-EXHAUSTED", "received a message with more than the maximum "
+                "of " QLLD " values", limit->max_values);
+        case GrpcMessageShape::TOO_DEEP:
+            return xsink->raiseException("GRPC-RESOURCE-EXHAUSTED", "received a message that is nested deeper than "
+                "the maximum of %d levels", limit->max_depth);
+        case GrpcMessageShape::INVALID:
+            return xsink->raiseException("GRPC-INVALID-ARGUMENT", "the data is not a valid %s message",
+                type->c_str());
+        case GrpcMessageShape::OK:
+            break;
+    }
+    return static_cast<int64>(values);
+}

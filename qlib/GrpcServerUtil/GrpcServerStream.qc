@@ -86,7 +86,7 @@ public class GrpcServerStream {
         #! Custom trailing metadata set by the handler
         hash<string, string> m_trailing_metadata();
         #! Read buffer for accumulating partial gRPC frames (live+async mode)
-        binary m_read_buf = binary();
+        GrpcFrameBuffer m_read_buf();
 
         #! Inbound @ref Qore::Thread::Queue "Queue" for live+async mode (client-streaming / bidi)
         /** When set, @ref read() pulls binary DATA chunks from this Queue
@@ -100,8 +100,14 @@ public class GrpcServerStream {
         #! True after END_STREAM has been observed on @ref m_async_inbound_queue
         bool m_async_reads_done = False;
 
-        #! The maximum size of a received message in live+async mode; <= 0 means no limit
-        int m_max_message_size = 0;
+        #! Checks and decodes the received messages, if the server sets it
+        *GrpcMessageDecoder m_decoder;
+
+        #! The memory of the call, if the server sets it
+        *GrpcCallMemory m_memory;
+
+        #! The deadline of the call, if the server sets it
+        *date m_deadline;
     }
 
     #! Create a server stream backed by an async HTTP/2 stream handle
@@ -165,11 +171,18 @@ public class GrpcServerStream {
             hash<string, string> metadata, int max_message_size = 0) {
         m_async_stream = async_stream;
         m_async_inbound_queue = inbound_queue;
-        m_max_message_size = max_message_size;
+        m_read_buf = new GrpcFrameBuffer(max_message_size);
         m_schema = schema;
         m_input_type = input_type;
         m_output_type = output_type;
         m_metadata = metadata;
+    }
+
+    #! Sets the limits of the server for the received messages (module-internal)
+    setLimits(GrpcMessageDecoder decoder, GrpcCallMemory memory, *date deadline) {
+        m_decoder = decoder;
+        m_memory = memory;
+        m_deadline = deadline;
     }
 
     #! Constructor for proxy/remote stream implementations
@@ -197,11 +210,16 @@ public class GrpcServerStream {
 
         @throw HTTP-BODY-TOO-LARGE the request data buffered for the stream exceeded the request body size limit of
         the HTTP/2 listener; the rest of the request is discarded
-        @throw GRPC-RESOURCE-EXHAUSTED a received message exceeds the maximum message size; the rest of the
-        request is discarded
+        @throw GRPC-RESOURCE-EXHAUSTED a received message exceeds the maximum message size or number of values, or
+        the server has no memory for it; the rest of the request is discarded
+        @throw GRPC-INVALID-ARGUMENT a received message is not valid; the rest of the request is discarded
+        @throw GRPC-UNIMPLEMENTED a received message is compressed; the rest of the request is discarded
+        @throw GRPC-DEADLINE-EXCEEDED the deadline of the call has passed; the rest of the request is discarded, also
+        messages that arrived but were not read yet, except those in the data that was already taken for an earlier
+        message
 
         @note an exception raised by this method that the handler does not catch is returned to the client as
-        the call's status; the two exceptions above as \c RESOURCE_EXHAUSTED
+        the call's status; the first two exceptions above as \c RESOURCE_EXHAUSTED
     */
     *hash<auto> read(*timeout timeout) {
         if (!exists m_async_inbound_queue) {
@@ -215,7 +233,17 @@ public class GrpcServerStream {
         if (!timeout) {
             timeout = 30s;
         }
-        date deadline = now_us() + milliseconds(timeout);
+        date end = now_us() + milliseconds(timeout);
+        # the client no longer waits for the call after its deadline
+        bool ends_call = m_deadline && m_deadline <= end;
+        if (ends_call) {
+            end = m_deadline;
+        }
+
+        # the handler is done with the previous message
+        if (m_memory) {
+            m_memory.set(m_read_buf.size());
+        }
 
         # Live+async: pull binary DATA chunks from the Queue that the
         # HttpServerAsyncIo I/O thread populates, parse gRPC frames
@@ -229,19 +257,32 @@ public class GrpcServerStream {
                 # drained + sentinel already seen — nothing more coming
                 return NOTHING;
             }
-            int remaining_ms = (deadline - now_us()).durationMilliseconds();
+            # rounded up, so that no read ends before the deadline of the call
+            int remaining_ms = ((end - now_us()).durationMicroseconds() + 999) / 1000;
             if (remaining_ms <= 0) {
+                if (ends_call) {
+                    endReads("GRPC-DEADLINE-EXCEEDED", "deadline exceeded");
+                    throw "GRPC-DEADLINE-EXCEEDED", "deadline exceeded";
+                }
                 return NOTHING;  # timeout waiting for next chunk
             }
             try {
                 auto v = m_async_inbound_queue.get(milliseconds(remaining_ms));
                 if (v instanceof binary) {
-                    m_read_buf += v;
+                    if (m_memory) {
+                        try {
+                            m_memory.set(m_read_buf.size() + v.size());
+                        } catch (hash<ExceptionInfo> ex) {
+                            endReads(ex.err, ex.desc);
+                            rethrow;
+                        }
+                    }
+                    m_read_buf.add(v);
                 } else if (v.typeCode() == NT_HASH) {
                     # the request exceeded the body size limit of the listener (HTTP-BODY-TOO-LARGE); the data
                     # received is incomplete, so no further message is returned
                     m_async_reads_done = True;
-                    m_read_buf = binary();
+                    m_read_buf.clear();
                     throw v.err, v.desc;
                 } else {
                     # NOTHING sentinel → END_STREAM observed by I/O thread.
@@ -251,14 +292,14 @@ public class GrpcServerStream {
                     # mid-frame); discard to prevent infinite loop.
                     m_async_reads_done = True;
                     *hash<auto> final_msg = tryParseFrame();
-                    if (!final_msg && m_read_buf.size() > 0) {
-                        m_read_buf = binary();
+                    if (!final_msg) {
+                        m_read_buf.clear();
                     }
                     return final_msg;
                 }
             } catch (hash<ExceptionInfo> ex) {
                 if (ex.err == "QUEUE-TIMEOUT") {
-                    return NOTHING;
+                    continue;
                 }
                 rethrow;
             }
@@ -281,12 +322,7 @@ public class GrpcServerStream {
         if (!m_async_reads_done) {
             return False;
         }
-        if (m_read_buf.size() < 5) {
-            return True;
-        }
-        int len = (m_read_buf[1] << 24) | (m_read_buf[2] << 16)
-            | (m_read_buf[3] << 8) | m_read_buf[4];
-        return m_read_buf.size() < 5 + len;
+        return !m_read_buf.hasFrame();
     }
 
     #! Write a response message
@@ -307,32 +343,30 @@ public class GrpcServerStream {
 
     #! Try to parse a complete gRPC frame from the read buffer (live mode)
     private *hash<auto> tryParseFrame() {
-        if (m_read_buf.size() < 5) {
-            return NOTHING;
+        try {
+            if (m_read_buf.nextCompressed()) {
+                throw "GRPC-UNIMPLEMENTED", "compressed messages are not supported";
+            }
+            *binary msg_data = m_read_buf.takeFrame();
+            if (!exists msg_data) {
+                return NOTHING;
+            }
+            return m_decoder
+                ? m_decoder.decode(msg_data, m_memory, m_read_buf.size())
+                : m_schema.decode(m_input_type, msg_data);
+        } catch (hash<ExceptionInfo> ex) {
+            endReads(ex.err, ex.desc);
+            rethrow;
         }
-        int len = (m_read_buf[1] << 24) | (m_read_buf[2] << 16)
-            | (m_read_buf[3] << 8) | m_read_buf[4];
-        if (m_max_message_size > 0 && len > m_max_message_size) {
-            string desc = sprintf("received a message of %d bytes, larger than the maximum message size of %d "
-                "bytes", len, m_max_message_size);
-            # stop the body read: the I/O thread discards the rest of the request instead of queuing it
-            m_async_inbound_queue.setError("GRPC-RESOURCE-EXHAUSTED", desc);
-            m_async_reads_done = True;
-            m_read_buf = binary();
-            throw "GRPC-RESOURCE-EXHAUSTED", desc;
-        }
-        if (m_read_buf.size() < 5 + len) {
-            return NOTHING;
-        }
-        # Extract the message
-        binary msg_data = m_read_buf.substr(5, len);
-        # Remove consumed bytes from buffer
-        if (m_read_buf.size() > 5 + len) {
-            m_read_buf = m_read_buf.substr(5 + len);
-        } else {
-            m_read_buf = binary();
-        }
-        return m_schema.decode(m_input_type, msg_data);
+    }
+
+    #! Ends the read side of the stream after an error
+    /** The I/O thread discards the rest of the request instead of queuing it
+    */
+    private endReads(string err, string desc) {
+        m_async_inbound_queue.setError(err, desc);
+        m_async_reads_done = True;
+        m_read_buf.clear();
     }
 
     #! Send initial response metadata (headers)

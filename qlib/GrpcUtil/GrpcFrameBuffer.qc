@@ -120,6 +120,13 @@ public class GrpcFrameBuffer {
         return payload;
     }
 
+    #! Returns True if the header of the next frame is available and marks its payload as compressed
+    /** @since %GrpcUtil 1.2
+    */
+    bool nextCompressed() {
+        return size() >= 5 && buf[consumed] != 0;
+    }
+
     #! Returns True if a complete frame is available
     /** @return True if @ref takeFrame() would return a payload
 

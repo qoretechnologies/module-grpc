@@ -71,6 +71,11 @@ DLLLOCAL QoreClass* initArrowSchemaClass(QoreNamespace& ns);
 DLLLOCAL QoreClass* initArrowRecordBatchClass(QoreNamespace& ns);
 DLLLOCAL QoreClass* initArrowIpcClass(QoreNamespace& ns);
 
+// Message limit class (defined by QPP-generated code)
+extern QoreClass* QC_GRPCMESSAGELIMIT;
+extern qore_classid_t CID_GRPCMESSAGELIMIT;
+DLLLOCAL QoreClass* initGrpcMessageLimitClass(QoreNamespace& ns);
+
 // Namespace
 extern QoreNamespace GrpcNs;
 

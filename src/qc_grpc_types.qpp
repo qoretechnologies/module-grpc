@@ -234,8 +234,10 @@ hashdecl Qore::Grpc::GrpcChannelOptions {
 /** @since %grpc 1.0
 */
 hashdecl Qore::Grpc::GrpcServerOptions {
-    //! The maximum size in bytes of one request message received; missing or <= 0 means no limit
-    /** The size is the length declared in the gRPC frame of the message, checked before the message is buffered;
+    //! The maximum size in bytes of one request message received; <= 0 means no limit
+    /** The default is 4 MiB, and 64 MiB for an @ref Grpc::ArrowFlightServer "ArrowFlightServer".
+
+        The size is the length declared in the gRPC frame of the message, checked before the message is buffered;
         a larger message fails the call with \c RESOURCE_EXHAUSTED.  For client-streaming and bidirectional calls,
         the error is raised by @ref Grpc::GrpcServerStream::read() "GrpcServerStream::read()" as a
         \c GRPC-RESOURCE-EXHAUSTED exception, which a handler that does not catch it returns to the client as
@@ -260,6 +262,75 @@ hashdecl Qore::Grpc::GrpcServerOptions {
         @since %grpc 1.0
     */
     *int max_request_body_size;
+
+    //! The maximum number of values of one request message received; <= 0 means no limit
+    /** The default is 1,000,000.  A decoded message has a value for each field of its type, also for those that the
+        serialized message does not have, so a small message can take much more memory than its size.  The values are
+        counted before the message is decoded; a message with more values, or with more than 100 levels, fails
+        the call with \c RESOURCE_EXHAUSTED.
+
+        @since %grpc 1.0.1
+    */
+    *int max_message_values;
+
+    //! The maximum number of calls that the server processes at the same time; <= 0 means no limit
+    /** The default is 1000 for all connections and listeners together, with calls that wait for a handler thread and
+        open streams.  A call over the limit fails with \c RESOURCE_EXHAUSTED and gets no handler thread.
+
+        @since %grpc 1.0.1
+    */
+    *int max_concurrent_calls;
+
+    //! The maximum memory in bytes for the request messages of all calls; <= 0 means no limit
+    /** The default is 1 GiB.  The memory is estimated from the size and the number of values of each message that is
+        received or that a handler works with; a stream uses none while it waits for its next message.  A call that
+        needs more than is left fails with \c RESOURCE_EXHAUSTED.
+
+        @since %grpc 1.0.1
+    */
+    *int max_request_memory;
+
+    //! The maximum time in milliseconds for a request to arrive; <= 0 means no limit
+    /** This is for unary and server-streaming calls, whose request is read completely before the handler is called.
+        The default is 120,000 (two minutes, and ten for an ArrowFlightServer), measured from the time when the server
+        begins to read the request.  A call whose request is not complete then, or at the deadline of the call, or
+        whose client sends no data for 30 seconds, fails with \c DEADLINE_EXCEEDED.
+
+        The messages of a client-streaming or bidirectional call are read one at a time by its handler, which gives the
+        time for each; these reads end at the deadline of the call as well.
+
+        @since %grpc 1.0.1
+    */
+    *int max_request_time;
+
+    //! Code that is called for each call before its request messages are decoded, to authorize the call
+    /** The code is called with two arguments: the path of the method as a string (ex:
+        \c "/package.Service/Method") and the metadata of the call as \c hash<string,string>.  The path is that of the
+        method that the server calls, with the names of the schema, also if the request names the package in another
+        way; for a method that does not exist it is the path of the request.  The code is called for every call, also
+        for reflection and for methods that do not exist.  Its return value is ignored.
+
+        An exception refuses the call, and its request is discarded.  The client receives the status for the exception
+        as for one of a handler, for example \c GRPC-UNAUTHENTICATED; for \c GRPC-INTERNAL and for an exception that
+        stands for no status, the client receives \c INTERNAL without the text of the exception.
+
+        The code runs in the handler thread of the call, which counts as a call until then, and in several threads at
+        the same time.  It must not wait without a limit.
+
+        @par Example:
+        @code{.py}
+GrpcServer server(schema, <GrpcServerOptions>{
+    "authorize": sub (string method, hash<string, string> metadata) {
+        if (!checkToken(metadata.authorization)) {
+            throw "GRPC-UNAUTHENTICATED", "invalid credentials";
+        }
+    },
+});
+        @endcode
+
+        @since %grpc 1.0.1
+    */
+    *code authorize;
 
     //! Enable gRPC server reflection (grpc.reflection.v1) for client service discovery
     /** When True, the server automatically registers the standard gRPC server reflection

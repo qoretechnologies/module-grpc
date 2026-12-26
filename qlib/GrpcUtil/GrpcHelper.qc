@@ -121,10 +121,14 @@ public class GrpcHelper {
     }
 
     #! Format a timeout value for the grpc-timeout header
-    /** @param timeout_ms timeout in milliseconds
+    /** @param timeout_ms timeout in milliseconds; a negative number is sent as 0
         @return the formatted timeout string (e.g., \c "5000m" for 5000ms)
     */
     static string formatTimeout(int timeout_ms) {
+        # a deadline that has passed; gRPC has no negative numbers
+        if (timeout_ms < 0) {
+            return "0m";
+        }
         if (timeout_ms >= 100000000) {
             return sprintf("%dS", timeout_ms / 1000);
         }
@@ -134,6 +138,9 @@ public class GrpcHelper {
     #! Parse a grpc-timeout header value
     /** @param value the timeout string (e.g., "5000m", "5S", "100u", "200n")
         @return the timeout in milliseconds, or NOTHING if the format is invalid
+
+        @note gRPC allows at most eight digits; a number of more than twelve digits is read as the largest number of
+        twelve digits
     */
     static *int parseTimeout(string value) {
         if (value.empty()) {
@@ -141,10 +148,11 @@ public class GrpcHelper {
         }
         string unit = value[-1];
         *string num_str = value.substr(0, value.size() - 1);
-        if (!num_str.val()) {
+        if (num_str !~ /^[0-9]+$/) {
             return NOTHING;
         }
-        int num = int(num_str);
+        # the largest number is small enough that no unit gives an overflow
+        int num = num_str.size() > 12 ? 999999999999 : int(num_str);
         switch (unit) {
             case "H": return num * 3600000;
             case "M": return num * 60000;

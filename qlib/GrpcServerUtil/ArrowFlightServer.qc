@@ -63,11 +63,26 @@ public class ArrowFlightServer {
         Mutex m_mutex();
     }
 
+    public {
+        #! The default maximum size of a request message in bytes (64 MiB)
+        const DefaultMaxFlightMessageSize = 64 * 1024 * 1024;
+
+        #! The default maximum time in milliseconds for the request of a unary or server-streaming call to arrive
+        /** Ten minutes: a message of the default maximum size arrives in this time with 112 KB/s */
+        const DefaultMaxFlightRequestTime = 600000;
+    }
+
     #! Create a new Arrow Flight server
-    /** @param opts optional gRPC server options (max message size, etc.)
+    /** @param opts optional gRPC server options (max message size, etc.); \c max_message_size is 64 MiB
+        (@ref DefaultMaxFlightMessageSize) if it is not given, as record batches are larger than other messages, and
+        \c max_request_time is ten minutes (@ref DefaultMaxFlightRequestTime)
     */
     constructor(*hash<GrpcServerOptions> opts) {
-        m_server = new GrpcServer(FlightProto::get(), opts);
+        m_server = new GrpcServer(FlightProto::get(),
+            <GrpcServerOptions>{
+                "max_message_size": DefaultMaxFlightMessageSize,
+                "max_request_time": DefaultMaxFlightRequestTime,
+            } + opts);
 
         # Register Flight RPC handlers
         m_server.registerHandler("FlightService", "ListFlights",
