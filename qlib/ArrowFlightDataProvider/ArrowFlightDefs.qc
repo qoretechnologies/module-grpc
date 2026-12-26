@@ -36,7 +36,7 @@ public namespace ArrowFlightDataProvider {
     public const MESSAGE_FLIGHT_SEND_BATCH = "flight-send-batch";
 
     #! Error data type for Flight events
-    public const FlightStreamErrorDataType = new HashDataType("FlightStreamError", {
+    public const FlightStreamErrorDataType = (new HashDataType("FlightStreamError")).addQoreFields({
         "err": {
             "type": AbstractDataProviderType::get(StringType),
             "desc": "The error code",
