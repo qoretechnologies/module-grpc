@@ -1836,6 +1836,8 @@ public class SalesforcePubSubTest inherits QUnit::Test {
         hash<GrpcChannelOptions> chopts = TestPubSubClient::channelOptions(PubSubUrl);
         assertEq(SSL_VERIFY_PEER, chopts.ssl.verify_mode, "the default endpoint verifies the certificate");
         assertEq(SSL_VERIFY_PEER, TestPubSubClient::channelOptions("https://localhost:1").ssl.verify_mode);
+        assertEq(SSL_VERIFY_PEER, TestPubSubClient::channelOptions("HTTPS://localhost:1").ssl.verify_mode);
+        assertEq(SSL_VERIFY_PEER, TestPubSubClient::channelOptions("localhost:1").ssl.verify_mode);
 
         # an explicit mode is kept, also none
         chopts = TestPubSubClient::channelOptions(PubSubUrl, {

@@ -153,35 +153,41 @@ hashdecl Qore::Grpc::GrpcCallResult {
 }
 
 //! SSL/TLS options for gRPC connections
-/** @since %grpc 1.0
+/** An option that cannot be applied raises \c GRPC-SSL-OPTION-ERROR; see @ref grpctlsguide
+
+    @since %grpc 1.0
 */
 hashdecl Qore::Grpc::GrpcSslOptions {
-    //! PEM-encoded root CA certificates
+    //! PEM-encoded root CA certificates, one or more, in which the chain of a peer's certificate must end
+    /** A channel verifies the server's certificate with them, and a secure port the certificates of clients; the CA
+        certificates of the system are not used then.  An intermediate CA certificate alone admits no peer.
+    */
     *string root_certs;
 
-    //! PEM-encoded client certificate for mutual TLS
+    //! PEM-encoded client certificate for mutual TLS; for a channel, with \c client_key
     *string client_cert;
 
-    //! PEM-encoded client private key for mutual TLS
+    //! PEM-encoded client private key for mutual TLS; for a channel, with \c client_cert
     *string client_key;
 
-    //! PEM-encoded server certificate
+    //! PEM-encoded server certificate; required for a secure port, and only for one
     *string server_cert;
 
-    //! PEM-encoded server private key
+    //! PEM-encoded server private key; required for a secure port, and only for one
     *string server_key;
 
-    //! If True, require client certificate for mutual TLS (server-side)
+    //! If True, a secure port refuses clients without a certificate that \c root_certs, which it needs, verify
     *bool require_client_auth;
 
     //! Peer certificate verification mode for a client channel
-    /** When set, this is applied to the channel's connection manager verbatim; use
-        @ref Qore::SSL_VERIFY_PEER to require that the server's certificate validates against
-        the system CA store, which is what a public endpoint needs.
+    /** @ref Qore::SSL_VERIFY_PEER requires a certificate that \c root_certs verify or, without them, the CA
+        certificates of the system, which is what a public endpoint needs.  @ref Qore::SSL_VERIFY_NONE accepts all
+        certificates and cannot be used with \c root_certs.
 
-        When not set, a client channel accepts all certificates including self-signed ones,
-        which is convenient for a local test server but must not be used against a production
-        service.
+        When neither this option nor \c root_certs is set, a channel accepts all certificates, including self-signed
+        ones, if its target starts with \c "https:" in lower case; this is convenient for a local test server but must
+        not be used against a production service.  Other targets with TLS follow the TLS verification mode of the
+        process then (see @ref Qore::set_global_tls_verify_mode()).
 
         @see @ref Qore::SSL_VERIFY_NONE, @ref Qore::SSL_VERIFY_PEER
 

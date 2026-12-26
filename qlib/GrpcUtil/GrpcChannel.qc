@@ -36,6 +36,10 @@ GrpcClient client(channel, schema, "MyService");
 */
 public class GrpcChannel {
     private {
+        #! All verification modes together: SSL_VERIFY_PEER, SSL_VERIFY_FAIL_IF_NO_PEER_CERT, SSL_VERIFY_CLIENT_ONCE and
+        #! the flag of OpenSSL for certificates that are asked for after the handshake
+        const VerifyModeMax = 0xf;
+
         #! Target URL (e.g., "https://localhost:50051")
         string m_target;
         #! Connection manager
@@ -46,13 +50,25 @@ public class GrpcChannel {
 
     #! Create a new gRPC channel to the given target
     /** @param target the target URL (e.g., \c "https://localhost:50051" or \c "http://localhost:50051")
-        @param opts optional channel options
+        @param opts optional channel options; the TLS options of \c opts.ssl for a target with TLS are:
+        - \c root_certs: the chain of the server's certificate must end in one of these root CA certificates, which
+          replace those of the system
+        - \c client_cert and \c client_key: the certificate that the channel presents to a server that asks for one,
+          and its private key
+        - \c verify_mode: the verification of the server's certificate
 
-        @note For a \c https target with no TLS verification configuration, all certificates are
-        accepted, including self-signed ones; this is convenient for a local test server but must
+        @throw GRPC-SSL-OPTION-ERROR a TLS option cannot be applied: it applies only to a server (\c server_cert,
+        \c server_key, \c require_client_auth), the target has no TLS, \c client_cert is given without \c client_key
+        or the reverse, or they do not belong together, \c root_certs is given with a \c verify_mode that does not
+        verify the server, or a certificate or key is not valid
+
+        @note For a target that starts with \c "https:" in lower case and no TLS verification configuration, all
+        certificates are accepted, including self-signed ones; this is convenient for a local test server but must
         not be used against a production service.  Set
         \c opts.ssl.verify_mode to
-        \c SSL_VERIFY_PEER to require verification against the system CA store.
+        \c SSL_VERIFY_PEER to require verification against the system CA store, or
+        \c opts.ssl.root_certs to require a certificate whose chain ends in one of the given root CA
+        certificates.
 
         @note Verification is only as good as the trust store OpenSSL finds.  On a host whose
         OpenSSL was built with an \c OPENSSLDIR that holds no CA bundle, verification fails with
@@ -68,22 +84,10 @@ public class GrpcChannel {
             "protocol": "h2",
         });
 
-        # Configure TLS
-        if (target =~ /^https:/) {
-            if (exists opts.ssl.verify_mode) {
-                # An explicit verification mode wins; SSL_VERIFY_NONE means "accept anything"
-                if (opts.ssl.verify_mode == SSL_VERIFY_NONE) {
-                    mgr_opts.accept_all_certs = True;
-                } else {
-                    mgr_opts.ssl_verify_mode = opts.ssl.verify_mode;
-                }
-            } else if (opts.ssl.root_certs) {
-                # When root_certs is provided, use strict verification
-                mgr_opts.ssl_verify_mode = SSL_VERIFY_PEER;
-            } else {
-                # No verification configuration — accept all certs for development/testing
-                mgr_opts.accept_all_certs = True;
-            }
+        if (GrpcChannel::hasTls(target)) {
+            mgr_opts += getTlsOptions(target, opts.ssl);
+        } else {
+            GrpcChannel::checkUnusedOptions(opts.ssl, keys (opts.ssl ?? {}), "applies only to a target with TLS");
         }
 
         # a unary response body is limited as it is received
@@ -93,6 +97,61 @@ public class GrpcChannel {
         m_max_message_size = opts.max_message_size ?? 0;
 
         m_mgr = new HttpClientIo::HttpClientConnectionManager(mgr_opts);
+    }
+
+    #! Returns @ref True if the connections of a channel for the target use TLS
+    /** A target without a scheme is reached with TLS, except a UNIX domain socket
+
+        @param target the target of a channel
+
+        @since %GrpcUtil 1.3
+    */
+    static bool hasTls(string target) {
+        try {
+            return HttpClientIo::HttpClientConnectionManager::getRequestScheme(parse_url(target)) == "https";
+        } catch (hash<ExceptionInfo> ex) {
+            # the first call reports that the target is not valid
+            return target !~ /^http:/i;
+        }
+    }
+
+    #! Refuses options that do not apply; an option that asks for nothing (an empty text or @ref False) is not used
+    private static checkUnusedOptions(*hash<GrpcSslOptions> ssl, *list<string> names, string reason) {
+        if (*string opt = (select names, ssl{$1}.val())[0]) {
+            throw "GRPC-SSL-OPTION-ERROR", sprintf("the %y option %s", opt, reason);
+        }
+    }
+
+    #! Returns the options of the connection manager for the TLS options of a channel
+    /** Every option that is set is applied, or it is an error
+    */
+    private static hash<auto> getTlsOptions(string target, *hash<GrpcSslOptions> ssl) {
+        GrpcChannel::checkUnusedOptions(ssl, ("server_cert", "server_key", "require_client_auth"),
+            "applies only to a secure port of a server");
+        if (ssl.verify_mode < 0 || ssl.verify_mode > VerifyModeMax) {
+            throw "GRPC-SSL-OPTION-ERROR", sprintf("the \"verify_mode\" option has the invalid value %d",
+                ssl.verify_mode);
+        }
+        hash<auto> rv = {};
+        if (exists ssl.root_certs) {
+            if (exists ssl.verify_mode && !ssl.verify_mode) {
+                throw "GRPC-SSL-OPTION-ERROR", "the \"root_certs\" option cannot be used with a \"verify_mode\" that "
+                    "does not verify the server";
+            }
+            rv.ssl_trust_store = GrpcHelper::getTrustStore(ssl.root_certs);
+            rv.ssl_verify_mode = (ssl.verify_mode ?? 0) | SSL_VERIFY_PEER;
+        } else if (ssl.verify_mode) {
+            rv.ssl_verify_mode = ssl.verify_mode;
+        } else if (exists ssl.verify_mode || target =~ /^https:/) {
+            # SSL_VERIFY_NONE, or no verification configuration: accept all certificates, for a test server; a target
+            # that is written in another way follows the TLS verification mode of the process
+            rv.accept_all_certs = True;
+        }
+        if (exists ssl.client_cert || exists ssl.client_key) {
+            hash<auto> pair = GrpcHelper::getKeyPair(ssl.client_cert, ssl.client_key, "client_cert", "client_key");
+            rv += {"client_cert": pair.cert, "client_pk": pair.key};
+        }
+        return rv;
     }
 
     #! Shut down the channel and close all connections

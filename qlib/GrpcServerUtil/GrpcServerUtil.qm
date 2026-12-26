@@ -29,10 +29,10 @@
 %requires AsyncSocketIo
 # earlier versions may not call prepareHttpRequest(), which counts the calls
 %requires HttpServerAsyncIo >= 1.1
-%requires(reexport) GrpcUtil >= 1.2
+%requires(reexport) GrpcUtil >= 1.3
 
 module GrpcServerUtil {
-    version = "1.2";
+    version = "1.3";
     desc = "Qore gRPC server module";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-grpc";
@@ -157,12 +157,21 @@ server.start();
 GrpcChannel channel("https://localhost:" + port);
     @endcode
 
+    Clients can be required to present a certificate; see @ref grpctlsmutual.
+
     @anchor grpcserverutilrelnotes
 
     @subpage grpcserverutilreleasenotes
 */
 
 /** @page grpcserverutilreleasenotes GrpcServerUtil Release Notes
+
+    @section grpcserverutil_v1_3 GrpcServerUtil Module Version 1.3
+    - a secure port verifies the certificates of clients: \c root_certs gives the root CA certificates in which their
+      chains must end, and \c require_client_auth refuses a client without one; before, both options had no effect
+    - a TLS option that a secure port cannot apply, and a missing \c server_cert or \c server_key or one that is not
+      valid, raises \c GRPC-SSL-OPTION-ERROR when the port is added (see @ref grpctlsoptions)
+    - listeners with the same port and different addresses have their own TLS configuration
 
     @section grpcserverutil_v1_2 GrpcServerUtil Module Version 1.2
     - <b>\c max_message_size</b>: request messages are limited to 4 MiB by default (64 MiB for an

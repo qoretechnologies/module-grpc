@@ -32,4 +32,52 @@ GrpcChannel channel("https://localhost:50051", <GrpcChannelOptions>{
     },
 });
     @endcode
+
+    With \c root_certs, the chain of the server's certificate must end in one of these root CA certificates; those of
+    the system are not used.  An intermediate CA certificate alone admits no server and no client.  Set \c verify_mode
+    to \c SSL_VERIFY_PEER without \c root_certs to verify the server with the CA certificates of the system.
+
+    @section grpctlsmutual Client certificates (mutual TLS)
+
+    @code{.py}
+# The server accepts only clients with a certificate that is issued by this CA
+int port = server.addSecurePort("localhost:0", <GrpcSslOptions>{
+    "server_cert": cert,
+    "server_key": key,
+    "root_certs": ReadOnlyFile::readTextFile("client-ca.crt"),
+    "require_client_auth": True,
+});
+
+# The client presents its certificate
+GrpcChannel channel("https://localhost:" + port, <GrpcChannelOptions>{
+    "ssl": <GrpcSslOptions>{
+        "root_certs": ReadOnlyFile::readTextFile("ca.crt"),
+        "client_cert": ReadOnlyFile::readTextFile("client.crt"),
+        "client_key": ReadOnlyFile::readTextFile("client.key"),
+    },
+});
+    @endcode
+
+    A client without such a certificate is refused in the TLS handshake, and no handler gets its calls.  With
+    \c root_certs but without \c require_client_auth, a client without a certificate is accepted, and one with a
+    certificate of another issuer is refused.  \c require_client_auth needs \c root_certs: the CA certificates of the
+    system would admit every client with a certificate of a public CA.
+
+    @section grpctlsoptions Which options apply where
+
+    |!Option|!Secure port|!Channel (\c https)
+    |\c server_cert, \c server_key|required|error
+    |\c root_certs|CA certificates for the certificates of clients|CA certificates for the server's certificate
+    |\c require_client_auth|needs \c root_certs|error
+    |\c client_cert, \c client_key|error|only together
+    |\c verify_mode|error|not \c SSL_VERIFY_NONE with \c root_certs
+
+    An option that cannot be applied raises \c GRPC-SSL-OPTION-ERROR when the port is added or the channel is created,
+    also a certificate or key that is not valid, a key that is not the key of its certificate, and an option for a
+    target without TLS.  An option of the other side that asks for nothing (an empty text, @ref False or
+    \c SSL_VERIFY_NONE) is accepted.  A target without a scheme (ex: \c "host:50051") is reached with TLS.
+
+    A key of a type that %Qore cannot sign certificates with (ex: Ed448, or RSA-PSS for another hash than SHA-256) is
+    refused for a certificate with an EC, RSA or Ed25519 key; with a certificate of another type, a wrong key is not
+    found then, and every TLS handshake fails.
 */

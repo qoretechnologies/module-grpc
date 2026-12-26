@@ -58,10 +58,10 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         hash<string, hash<ProtobufServiceInfo>> m_services;
 
         #! Listener sockets, each wrapped in an HttpListener on start()
-        list<Socket> m_listeners;
-
-        #! SSL config keyed by listener port
-        list<hash<auto>> m_ssl_configs;
+        /** Each entry has the socket as \c sock and, for a secure port, its TLS configuration as \c tls (see
+            getListenerTls()): both are added at once, so that a secure port cannot be started without its configuration
+        */
+        list<hash<auto>> m_listeners;
 
         #! Running state flag
         bool m_running = False;
@@ -202,7 +202,8 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
     int addInsecurePort(string addr) {
         Socket sock = bindListener(addr);
         int port = sock.getPort();
-        m_listeners += sock;
+        AutoLock al(m_mutex);
+        push m_listeners, {"sock": sock};
         return port;
     }
 
@@ -214,15 +215,63 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
 
         The listener socket is bound as described for @ref addInsecurePort().
 
+        @param addr the address to bind, as \c "host:port"; port \c 0 binds a port assigned by the system
+        @param ssl the certificate and key of the server and the rules for client certificates:
+        - \c server_cert and \c server_key are required
+        - with \c root_certs, the chain of a certificate that a client presents must end in one of these root CA
+          certificates; a client without a certificate is accepted
+        - with \c require_client_auth, a client must also present such a certificate; it needs \c root_certs, as the
+          CA certificates of the system would admit every client with a certificate of a public CA
+        .
+        A client that is refused fails in the TLS handshake, and none of its calls is handled.
+
+        @return the port bound
+
         @throw GRPC-BIND-ERROR the address cannot be bound or the socket cannot listen; the message names the system
         error and its error number
+        @throw GRPC-SSL-OPTION-ERROR an option is missing, or is one that applies only to a channel (\c client_cert,
+        \c client_key and \c verify_mode), or a certificate or key is not valid, or \c server_key is
+        not the key of \c server_cert; no port is bound
     */
     int addSecurePort(string addr, hash<GrpcSslOptions> ssl) {
+        hash<auto> config = getListenerTls(ssl);
         Socket sock = bindListener(addr);
+        if (config.trust_store) {
+            # each accepted socket gets the trust store of its listener
+            sock.setSslTrustStore(config.trust_store);
+        }
         int port = sock.getPort();
-        m_listeners += sock;
-        m_ssl_configs += {"port": port, "ssl": ssl};
+        AutoLock al(m_mutex);
+        push m_listeners, {"sock": sock, "tls": config};
         return port;
+    }
+
+    #! Returns the certificate, the key and the rules for client certificates of a secure listener
+    /** Every option that is set is applied, or it is an error: an option that is ignored would leave the server open
+        without a sign of it
+    */
+    private static hash<auto> getListenerTls(hash<GrpcSslOptions> ssl) {
+        foreach string opt in (("client_cert", "client_key", "verify_mode")) {
+            if (ssl{opt}.val()) {
+                throw "GRPC-SSL-OPTION-ERROR", sprintf("the %y option applies only to a channel; a secure port "
+                    "verifies the certificates of clients with \"root_certs\" and \"require_client_auth\"", opt);
+            }
+        }
+        hash<auto> rv = {
+            "verify": SSL_VERIFY_NONE,
+        } + GrpcHelper::getKeyPair(ssl.server_cert, ssl.server_key, "server_cert", "server_key");
+        if (exists ssl.root_certs) {
+            rv.trust_store = GrpcHelper::getTrustStore(ssl.root_certs);
+            rv.verify = SSL_VERIFY_PEER;
+        }
+        if (ssl.require_client_auth) {
+            if (!rv.trust_store) {
+                throw "GRPC-SSL-OPTION-ERROR", "the \"require_client_auth\" option needs \"root_certs\" with the CA "
+                    "certificates in which the chains of the certificates of the clients end";
+            }
+            rv.verify |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+        }
+        return rv;
     }
 
     #! Returns a socket bound to the given address and listening, or throws GRPC-BIND-ERROR naming the cause
@@ -254,9 +303,8 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         m_ctl.start();
 
         for (int i = 0; i < m_listeners.size(); ++i) {
-            Socket listener = m_listeners[i];
-            int port = listener.getPort();
-            *hash<auto> ssl_cfg = getSslConfig(port);
+            Socket listener = m_listeners[i].sock;
+            *hash<auto> ssl_cfg = m_listeners[i].tls;
             bool ssl = exists ssl_cfg;
             # gRPC is HTTP/2 only — pin the version so the listener does not
             # fall back to HTTP/1.x.  Plaintext (h2c) for insecure ports,
@@ -264,24 +312,11 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
             string http_version = ssl
                 ? HttpServerAsyncIo::HttpVersionMode::Http20
                 : HttpServerAsyncIo::HttpVersionMode::H2c;
-            # HttpAsyncSocketIoController::addListener expects SSLCertificate /
-            # SSLPrivateKey objects (the HttpServer.qm caller contract), not
-            # raw PEM strings.  Build them here from the PEM the user gave us
-            # in the GrpcSslOptions.
-            *SSLCertificate cert;
-            *SSLPrivateKey key;
-            if (ssl) {
-                if (ssl_cfg.ssl.server_cert) {
-                    cert = new SSLCertificate(ssl_cfg.ssl.server_cert);
-                }
-                if (ssl_cfg.ssl.server_key) {
-                    key = new SSLPrivateKey(ssl_cfg.ssl.server_key);
-                }
-            }
-            # the listener limits the request data it buffers for a stream before the data is read; the
-            # arguments before the limit are the defaults of addListener()
-            m_ctl.addListener(listener, self, ssl, cert, key, http_version, SSL_VERIFY_NONE, True, False,
-                m_opts.max_request_body_size ?? 0);
+            # a certificate of a client is verified, and one that is not valid is refused, only with a trust store
+            int verify = ssl_cfg.verify ?? SSL_VERIFY_NONE;
+            # the listener limits the request data it buffers for a stream before the data is read
+            m_ctl.addListener(listener, self, ssl, ssl_cfg.cert, ssl_cfg.key, http_version, verify,
+                verify == SSL_VERIFY_NONE, False, m_opts.max_request_body_size ?? 0);
         }
 
         m_lifecycle.inc();
@@ -309,7 +344,7 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
             m_ctl.stop();
         }
         for (int i = 0; i < m_listeners.size(); ++i) {
-            try { m_listeners[i].close(); } catch () {}
+            try { m_listeners[i].sock.close(); } catch () {}
         }
         m_lifecycle.dec();
     }
@@ -492,16 +527,6 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
             "close": False,
             "return_to_idle": True,
         };
-    }
-
-    #! Look up the SSL config for a listener port (or NOTHING if insecure)
-    private *hash<auto> getSslConfig(int port) {
-        for (int i = 0; i < m_ssl_configs.size(); ++i) {
-            if (m_ssl_configs[i].port == port) {
-                return m_ssl_configs[i];
-            }
-        }
-        return NOTHING;
     }
 
     #! Extract gRPC application metadata from H2 request headers

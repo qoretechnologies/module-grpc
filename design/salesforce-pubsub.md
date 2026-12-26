@@ -209,9 +209,9 @@ it whichever form is loaded.
 ### The Pub/Sub endpoint's certificate is verified
 
 `GrpcSslOptions::verify_mode` is honoured by `GrpcChannel`, and `SalesforcePubSubClient` sets
-`SSL_VERIFY_PEER` for any `https` endpoint, so `api.pubsub.salesforce.com` is verified against the
-system CA store rather than accepted unconditionally. `GrpcChannel`'s permissive default is
-unchanged, which is what a local test server needs.
+`SSL_VERIFY_PEER` for any endpoint that is reached with TLS (`GrpcChannel::hasTls()`), so
+`api.pubsub.salesforce.com` is verified against the system CA store rather than accepted unconditionally.
+`GrpcChannel`'s permissive default is unchanged, which is what a local test server needs.
 
 ## Not implemented
 

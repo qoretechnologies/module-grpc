@@ -176,6 +176,10 @@ int port = server.addSecurePort("localhost:0", <GrpcSslOptions>{
 GrpcChannel channel("https://localhost:50051");
 ```
 
+A channel for an `https://` target accepts every server certificate unless `root_certs` or `verify_mode` is set.  For
+mutual TLS, set `root_certs` and `require_client_auth` on the secure port, and `client_cert` and `client_key` on the
+channel.
+
 ### Metadata and Timeouts
 
 ```qore

@@ -21,6 +21,10 @@
       reflection; see @ref grpclimitsauthorize
     - a compressed request message fails with \c UNIMPLEMENTED, and a complete request message that cannot be decoded or
       a unary request with more than one message with \c INVALID_ARGUMENT, in all kinds of calls
+    - <b>TLS options</b>: a secure port verifies the certificates of clients with \c root_certs and
+      \c require_client_auth, and a channel applies \c root_certs, \c client_cert and \c client_key; before, these
+      options had no such effect.  An option that cannot be applied raises \c GRPC-SSL-OPTION-ERROR; see
+      @ref grpctlsoptions (<a href="https://github.com/qoretechnologies/qore/issues/10179">qore#10179</a>)
 
     @section grpc_v1_0 grpc Module Version 1.0
     - initial release
