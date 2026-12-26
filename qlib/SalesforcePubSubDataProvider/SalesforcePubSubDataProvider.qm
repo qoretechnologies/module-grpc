@@ -35,7 +35,7 @@
 %requires GrpcUtil >= 1.3
 
 module SalesforcePubSubDataProvider {
-    version = "1.1";
+    version = "1.2";
     desc = "User module providing a Salesforce Pub/Sub API event data provider";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-grpc";
@@ -348,7 +348,7 @@ module SalesforcePubSubDataProvider {
       "SalesforcePubSubSubscription": the subscription state machine — flow control, keepalive,
       replay position, token refresh and reconnection
     - @ref SalesforcePubSubDataProvider::SalesforcePubSubProto "SalesforcePubSubProto": the
-      vendored \c pubsub_api.proto as a cached \c ProtobufSchema
+      vendored \c pubsub_api.proto as a \c ProtobufSchema
 
     @section salesforcepubsubdataprovider_event_data Event Data
 
@@ -443,6 +443,11 @@ subscr.start();
 */
 
 /** @page salesforcepubsubdataproviderreleasenotes SalesforcePubSubDataProvider Release Notes
+
+    @section salesforcepubsubdataprovider_v1_2 SalesforcePubSubDataProvider Module Version 1.2
+    - every client has a schema of the protocol of its own, whose definition is part of the module instead of being read
+      from a file at the first use: the client no longer depends on the sandbox of the code that used the module first
+      (<a href="https://github.com/qoretechnologies/qore/issues/10220">issue 10220</a>)
 
     @section salesforcepubsubdataprovider_v1_1 SalesforcePubSubDataProvider Module Version 1.1
     - the server's certificate is verified by default for every URL that is reached with TLS, whatever the TLS

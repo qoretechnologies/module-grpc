@@ -42,6 +42,10 @@
       loop `while (*hash<auto> msg = stream.read())` will stop at the first empty message and must use
       `while (exists (*hash<auto> msg = stream.read()))` instead
       (<a href="https://github.com/qoretechnologies/qore/issues/10088">qore#10088</a>)
+    - Arrow Flight clients and servers and Salesforce Pub/Sub clients each have a protocol schema of their own, so they
+      no longer depend on the sandbox of the code that used the module first; the Pub/Sub definition is part of the
+      module and no longer read from a file
+      (<a href="https://github.com/qoretechnologies/qore/issues/10220">qore#10220</a>)
 
     @section grpc_v1_0 grpc Module Version 1.0
     - initial release

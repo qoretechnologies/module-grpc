@@ -1,5 +1,5 @@
 # -*- mode: qore; indent-tabs-mode: nil -*-
-#! @file FlightProto.qc Arrow Flight protocol definition and cached schema
+#! @file FlightProto.qc Arrow Flight protocol definition and schema
 
 /*  FlightProto.qc Copyright 2026 Qore Technologies, s.r.o.
 
@@ -24,11 +24,11 @@
 
 public namespace Grpc {
 
-#! Provides the Arrow Flight protocol definition and a cached ProtobufSchema
+#! Provides the Arrow Flight protocol definition and its ProtobufSchema
 /** The Arrow Flight protocol is a gRPC-based protocol for high-performance
     columnar data exchange defined by Apache Arrow. This class embeds the
-    \c flight.proto definition and provides a cached @ref Qore::Protobuf::ProtobufSchema
-    for use by Flight clients and servers.
+    \c flight.proto definition and provides a new @ref Qore::Protobuf::ProtobufSchema
+    for each Flight client and server.
 
     @par Example:
     @code{.py}
@@ -166,28 +166,16 @@ message PutResult {
         const FLIGHT_DESCRIPTOR_CMD = 2;
     }
 
-    private {
-        #! Cached schema instance
-        static ProtobufSchema m_schema;
-        #! Mutex for thread-safe lazy initialization
-        static Mutex m_mutex();
-    }
-
-    #! Returns the cached Flight protocol ProtobufSchema
-    /** Creates the schema on first call and caches it for subsequent use.
-        Thread-safe.
+    #! Returns a new ProtobufSchema of the Flight protocol
+    /** Each call parses the definition (well under a millisecond), so that every client and server has a schema of its
+        own: an object belongs to the sandbox of the code that it is created for, so one schema for all callers would
+        belong to the first one (<a href="https://github.com/qoretechnologies/qore/issues/10220">issue 10220</a>).
+        Keep the returned object instead of calling this method for each message.
 
         @return the @ref Qore::Protobuf::ProtobufSchema for the Arrow Flight protocol
     */
     static ProtobufSchema get() {
-        if (m_schema) {
-            return m_schema;
-        }
-        AutoLock al(m_mutex);
-        if (!m_schema) {
-            m_schema = new ProtobufSchema(FlightProtoDefinition);
-        }
-        return m_schema;
+        return new ProtobufSchema(FlightProtoDefinition);
     }
 }
 

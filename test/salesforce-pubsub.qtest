@@ -874,10 +874,10 @@ public class SalesforcePubSubTest inherits QUnit::Test {
         sfconn = cast<SalesforceRestClient::SalesforceRestConnection>(conn);
     }
 
-    #! The vendored proto is loaded from disk and describes the whole service
+    #! The vendored proto describes the whole service
     testVendoredProto() {
         ProtobufSchema schema = SalesforcePubSubProto::get();
-        assertEq(schema, SalesforcePubSubProto::get(), "the schema is cached, not reparsed");
+        assertFalse(schema == SalesforcePubSubProto::get(), "each client has a schema of its own");
 
         list<auto> services = schema.services();
         assertEq(1, services.size(), "the proto declares exactly one service");
@@ -893,11 +893,10 @@ public class SalesforcePubSubTest inherits QUnit::Test {
         assertEq("eventbus.v1.FetchResponse", methods.Subscribe.output_type);
         assertFalse(methods.GetSchema.server_streaming, "GetSchema is unary");
 
-        # the proto must be a resource file that ships with the module, not a string constant: this
-        # is what the *.proto resource glob in QoreMacros.cmake exists for
+        # the text in the module is the vendored file, which can be compared with the upstream one
         string proto = dirname(get_module_hash().SalesforcePubSubDataProvider.filename)
             + "/" + SalesforcePubSubProto::ProtoFileName;
-        assertTrue(is_file(proto), sprintf("%y is a file in the module directory", proto));
+        assertEq(File::readTextFile(proto), PubSubProtoDefinition, "the module has the text of the vendored file");
 
         # the flow-control cap is the API's, so it has to match what the module enforces
         assertEq(100, MaxNumRequested);

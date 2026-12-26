@@ -25,16 +25,12 @@
 #! Contains all public definitions in the SalesforcePubSubDataProvider module
 public namespace SalesforcePubSubDataProvider {
 
-#! Provides the Salesforce Pub/Sub API protocol definition as a cached \c ProtobufSchema
+#! Provides the Salesforce Pub/Sub API protocol definition as a \c ProtobufSchema
 /** The protocol definition is the upstream
     <a href="https://github.com/forcedotcom/pub-sub-api/blob/main/pubsub_api.proto">pubsub_api.proto</a>
-    from \c forcedotcom/pub-sub-api, vendored verbatim into this module directory under its
-    CC0-1.0 licence and loaded from disk at runtime.
-
-    It is a file rather than a string constant on purpose: a vendored \c .proto that can be
-    diffed against upstream is the point, and directory modules install \c *.proto resources
-    next to the module, so \c get_script_dir() finds it both in the
-    build tree and after installation.
+    from \c forcedotcom/pub-sub-api, vendored verbatim into this module directory under its CC0-1.0 licence. The file is
+    the reference that can be compared with the upstream one; the module uses its text in
+    @ref PubSubProtoDefinition, so that it needs no access to the file system.
 
     @par Example:
     @code{.py}
@@ -54,35 +50,24 @@ public class SalesforcePubSubProto {
         const ReplayPresetEnum = "eventbus.v1.ReplayPreset";
     }
 
-    private {
-        #! The cached schema
-        static *ProtobufSchema m_schema;
-
-        #! The cached replay preset name -> wire value map
+    private:internal {
+        #! The replay preset name -> wire value map, set at the first use
+        /** Set and read without a lock, which code that is stopped or reaches a limit of its sandbox could keep; two
+            threads that need it first at the same time make the same map
+        */
         static *hash<string, int> m_replay_presets;
-
-        #! Lock protecting @ref m_schema and @ref m_replay_presets
-        static Mutex m_lock();
     }
 
-    #! Returns the cached Pub/Sub protocol schema, parsing the vendored file on first use
-    /** @return the \c ProtobufSchema for the \c eventbus.v1 package
+    #! Returns a new schema of the Pub/Sub protocol
+    /** Each call parses the definition (well under a millisecond), so that every client has a schema of its own: an
+        object belongs to the sandbox of the code that it is created for, so one schema for all callers would belong to
+        the first one (<a href="https://github.com/qoretechnologies/qore/issues/10220">issue 10220</a>). Keep the
+        returned object instead of calling this method for each message.
 
-        @throw SALESFORCE-PUBSUB-ERROR if the vendored protocol definition cannot be loaded
+        @return the \c ProtobufSchema for the \c eventbus.v1 package
     */
     static ProtobufSchema get() {
-        AutoLock al(m_lock);
-        if (!m_schema) {
-            string dir = get_script_dir();
-            try {
-                m_schema = new ProtobufSchema(dir, ProtoFileName);
-            } catch (hash<ExceptionInfo> ex) {
-                throw "SALESFORCE-PUBSUB-ERROR", sprintf("cannot load the vendored Pub/Sub "
-                    "protocol definition %y from %y: %s: %s", ProtoFileName, dir, ex.err,
-                    ex.desc);
-            }
-        }
-        return m_schema;
+        return ProtobufSchema::fromContent(PubSubProtoDefinition, ProtoFileName);
     }
 
     #! Returns the wire value of a \c ReplayPreset enum name
@@ -100,15 +85,10 @@ public class SalesforcePubSubProto {
         @throw SALESFORCE-PUBSUB-ERROR the name is not a value of the \c ReplayPreset enum
     */
     static int getReplayPresetValue(string name) {
-        # the schema is resolved before the lock is taken: get() takes the same non-reentrant lock
-        ProtobufSchema schema = SalesforcePubSubProto::get();
-        hash<string, int> presets;
-        {
-            AutoLock al(m_lock);
-            if (!m_replay_presets) {
-                m_replay_presets = schema.enumValues(ReplayPresetEnum);
-            }
-            presets = m_replay_presets;
+        *hash<string, int> known = m_replay_presets;
+        hash<string, int> presets = known ?? SalesforcePubSubProto::get().enumValues(ReplayPresetEnum);
+        if (!known) {
+            m_replay_presets = presets;
         }
         if (!presets.hasKey(name)) {
             throw "SALESFORCE-PUBSUB-ERROR", sprintf("%y is not a value of the %y enum; expecting "
