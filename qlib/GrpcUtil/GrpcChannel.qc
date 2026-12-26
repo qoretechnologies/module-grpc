@@ -148,16 +148,25 @@ public class GrpcChannel {
         }
     }
 
-    #! Refuses CA certificates in the options of the channel or of the manager if the other ones turn the verification
-    #! of the server off
+    #! Refuses CA certificates that would not be used
+    /** They are not used if the options of the channel or of the manager do not verify the server, which every mode
+        without \c SSL_VERIFY_PEER does, or if both name CA certificates, as the manager uses only one of them
+    */
     private static checkManagerOptions(*hash<GrpcSslOptions> ssl, *hash<auto> tls_mgr_opts) {
         *int mode = tls_mgr_opts.ssl_verify_mode;
-        if (exists ssl.root_certs && (tls_mgr_opts.accept_all_certs || (exists mode && !mode))) {
-            throw "GRPC-SSL-OPTION-ERROR", "the \"root_certs\" option cannot be used with connection manager options "
-                "that do not verify the server";
-        }
-        if (exists ssl.verify_mode && !ssl.verify_mode && !exists mode && !tls_mgr_opts.accept_all_certs) {
-            if (*string opt = (select CaManagerOptions, exists tls_mgr_opts{$1})[0]) {
+        *string opt = (select CaManagerOptions, exists tls_mgr_opts{$1})[0];
+        if (exists ssl.root_certs) {
+            if (tls_mgr_opts.accept_all_certs || (exists mode && !(mode & SSL_VERIFY_PEER))) {
+                throw "GRPC-SSL-OPTION-ERROR", "the \"root_certs\" option cannot be used with connection manager "
+                    "options that do not verify the server";
+            }
+            if (opt) {
+                throw "GRPC-SSL-OPTION-ERROR", sprintf("the \"root_certs\" option cannot be used with the connection "
+                    "manager option %y; only one of them would be used", opt);
+            }
+        } else if (opt) {
+            if (exists ssl.verify_mode && !(ssl.verify_mode & SSL_VERIFY_PEER) && !exists mode
+                && !tls_mgr_opts.accept_all_certs) {
                 throw "GRPC-SSL-OPTION-ERROR", sprintf("the connection manager option %y cannot be used with a "
                     "\"verify_mode\" that does not verify the server", opt);
             }

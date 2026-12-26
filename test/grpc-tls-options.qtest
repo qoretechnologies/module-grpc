@@ -312,7 +312,11 @@ class GrpcTlsOptionsTest inherits QUnit::Test {
             call(new GrpcChannel("https://" + hosts.good, no_verify, {"protocol": "x"}));
         });
 
-        # CA certificates are never ignored silently
+        # CA certificates are never ignored silently; a mode without SSL_VERIFY_PEER does not verify
+        hash<GrpcChannelOptions> with_ca = <GrpcChannelOptions>{"ssl": <GrpcSslOptions>{"root_certs": ca}};
+        hash<GrpcChannelOptions> no_peer = <GrpcChannelOptions>{
+            "ssl": <GrpcSslOptions>{"verify_mode": SSL_VERIFY_FAIL_IF_NO_PEER_CERT},
+        };
         hash<auto> cas = {
             "ssl_ca_file": Certs + "ca.pem",
             "ssl_ca_path": Certs,
@@ -322,6 +326,13 @@ class GrpcTlsOptionsTest inherits QUnit::Test {
             hash<auto> mgr_ca = {i.key: i.value};
             assertThrows("GRPC-SSL-OPTION-ERROR", i.key, sub () {
                 new GrpcChannel("https://" + hosts.good, no_verify, mgr_ca);
+            });
+            assertThrows("GRPC-SSL-OPTION-ERROR", i.key, sub () {
+                new GrpcChannel("https://" + hosts.good, no_peer, mgr_ca);
+            });
+            # only one of both would be used
+            assertThrows("GRPC-SSL-OPTION-ERROR", i.key, sub () {
+                new GrpcChannel("https://" + hosts.good, with_ca, mgr_ca);
             });
             # a setting of the manager itself decides
             if (i.key != "ssl_ca_path") {
@@ -334,8 +345,8 @@ class GrpcTlsOptionsTest inherits QUnit::Test {
                 call(new GrpcChannel("https://" + hosts.expired, no_verify, mgr_ca + {"accept_all_certs": True}));
             });
         }
-        hash<GrpcChannelOptions> with_ca = <GrpcChannelOptions>{"ssl": <GrpcSslOptions>{"root_certs": ca}};
-        foreach hash<auto> off in ({"accept_all_certs": True}, {"ssl_verify_mode": SSL_VERIFY_NONE}) {
+        foreach hash<auto> off in ({"accept_all_certs": True}, {"ssl_verify_mode": SSL_VERIFY_NONE},
+            {"ssl_verify_mode": SSL_VERIFY_FAIL_IF_NO_PEER_CERT}) {
             assertThrows("GRPC-SSL-OPTION-ERROR", "root_certs", sub () {
                 new GrpcChannel("https://" + hosts.good, with_ca, off);
             });
