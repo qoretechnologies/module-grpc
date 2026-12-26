@@ -71,14 +71,17 @@ public class GrpcChannel {
         @param tls_mgr_opts the TLS options of the connection manager for a target with TLS, by the names of
         @ref HttpClientIo::HttpClientConnectionManagerOptions "HttpClientConnectionManagerOptions" (see
         @ref Grpc::GrpcChannel::TlsManagerOptions "TlsManagerOptions"), for example the result of
-        \c ConnectionProvider::HttpConnection::getAsyncTlsManagerOptions(); other keys are ignored; an option given
-        here takes precedence over the same setting in \c opts.ssl, but CA certificates given in one of them cannot be
-        used with a setting of the other one that does not verify the server
+        \c ConnectionProvider::HttpConnection::getAsyncTlsManagerOptions(); other keys with the prefix \c ssl_ are
+        refused, for example \c ssl_ca_cert_data, and all others are ignored; an option given here takes precedence
+        over the same setting in \c opts.ssl, but CA certificates given in one of them cannot be used with a setting
+        of the other one that does not verify the server
 
         @throw GRPC-SSL-OPTION-ERROR a TLS option cannot be applied: it applies only to a server (\c server_cert,
         \c server_key, \c require_client_auth), the target has no TLS, \c client_cert is given without \c client_key
         or the reverse, or they do not belong together, CA certificates are given with a setting that does not
-        verify the server, or the first certificate of a text or a key is not valid
+        verify the server or both in \c root_certs and in \a tls_mgr_opts, \a tls_mgr_opts has a key with the prefix
+        \c ssl_ that is not an option of the connection manager, or the first certificate of a text or a key is not
+        valid
 
         @note For a target with TLS and no TLS verification configuration, the certificate and the host name of the
         server are verified as the process-wide TLS verification mode says, which verifies them by default (see
@@ -148,11 +151,17 @@ public class GrpcChannel {
         }
     }
 
-    #! Refuses CA certificates that would not be used
+    #! Refuses CA certificates that would not be used, and TLS options that the connection manager does not have
     /** They are not used if the options of the channel or of the manager do not verify the server, which every mode
         without \c SSL_VERIFY_PEER does, or if both name CA certificates, as the manager uses only one of them
     */
     private static checkManagerOptions(*hash<GrpcSslOptions> ssl, *hash<auto> tls_mgr_opts) {
+        if (*string unknown = (select keys tls_mgr_opts, $1 =~ /^ssl_/ && exists tls_mgr_opts{$1}
+            && !inlist($1, TlsManagerOptions))[0]) {
+            throw "GRPC-SSL-OPTION-ERROR", sprintf("the connection manager has no option %y and would ignore it; "
+                "CA certificates that are not in a file are given with the option \"ssl_trust_store\", and the "
+                "verification of the server with \"ssl_verify_mode\"", unknown);
+        }
         *int mode = tls_mgr_opts.ssl_verify_mode;
         *string opt = (select CaManagerOptions, exists tls_mgr_opts{$1})[0];
         if (exists ssl.root_certs) {

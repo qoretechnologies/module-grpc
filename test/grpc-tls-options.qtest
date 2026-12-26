@@ -10,6 +10,7 @@
 %requires grpc
 %requires protobuf
 %requires QUnit
+%requires HttpClientIo
 %requires HttpServer
 %requires Util
 %requires ../qlib/GrpcUtil
@@ -77,6 +78,14 @@ class GrpcTlsOptionsTest inherits QUnit::Test {
             "get_remote_certs": True,
             "ssl_verify_flags": SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
         });
+        # one request without a time limit: with some execution modes, the first request compiles the code of the client
+        # and of the server, which can take longer than the limit of the requests of the test
+        HttpClientConnectionManager mgr(<HttpClientConnectionManagerOptions>{
+            "request_timeout": 0,
+            "accept_all_certs": True,
+        });
+        on_exit mgr.closeAll();
+        mgr.request("https://" + hosts.good, "POST", "/warm-up", {"Content-Type": "application/grpc"}, <00>);
     }
 
     globalTearDown() {
@@ -344,6 +353,24 @@ class GrpcTlsOptionsTest inherits QUnit::Test {
             accepted("SSL_VERIFY_NONE, " + i.key + " and accept_all_certs", nothing sub () {
                 call(new GrpcChannel("https://" + hosts.expired, no_verify, mgr_ca + {"accept_all_certs": True}));
             });
+        }
+        # an option that only a connection has is not dropped either; the error does not show its value
+        foreach hash<auto> i in ({"ssl_ca_cert_data": ca, "ssl_verify_cert": True, "ssl_cert_data": "SECRET"}
+            .pairIterator()) {
+            hash<auto> mgr = {i.key: i.value};
+            foreach *hash<GrpcChannelOptions> opts in (NOTHING, with_ca, no_verify) {
+                try {
+                    new GrpcChannel("https://" + hosts.good, opts, mgr);
+                    fail(i.key + " was accepted");
+                } catch (hash<ExceptionInfo> ex) {
+                    assertEq("GRPC-SSL-OPTION-ERROR", ex.err);
+                    assertRegex(i.key + ".*ssl_trust_store", ex.desc);
+                    assertNRegex("SECRET|BEGIN CERT", ex.desc);
+                }
+            }
+            # without a value it is not given, and a target without TLS has no use for any TLS option of the manager
+            new GrpcChannel("https://" + hosts.good, NOTHING, {i.key: NOTHING});
+            new GrpcChannel("http://" + hosts.good, NOTHING, mgr);
         }
         foreach hash<auto> off in ({"accept_all_certs": True}, {"ssl_verify_mode": SSL_VERIFY_NONE},
             {"ssl_verify_mode": SSL_VERIFY_FAIL_IF_NO_PEER_CERT}) {

@@ -30,7 +30,7 @@
       accepted without a verification setting.  \c grpcs:// and \c flights:// connections and their data providers
       take the TLS client options of the HTTP connection schemes (see @ref grpctlsconnection).
       CA certificates given with a setting that does not verify the server, or for both a channel and its
-      connection manager, raise \c GRPC-SSL-OPTION-ERROR.
+      connection manager, and unknown \c ssl_ options of that manager raise \c GRPC-SSL-OPTION-ERROR.
       <b>Upgrade note:</b> for a server with a certificate that the system does not trust, give its CA certificate,
       or turn the verification off explicitly.  Code that is restricted from the file system and was lent a
       \c flights:// connection can use it only with the URL and the options of its creator, as with the other

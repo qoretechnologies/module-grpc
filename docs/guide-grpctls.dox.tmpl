@@ -108,5 +108,6 @@ GrpcChannel channel("https://localhost:" + port, <GrpcChannelOptions>{
     The @ref Grpc::GrpcChannel "GrpcChannel" constructor takes such options for its connection manager as an own
     argument.  CA certificates are never ignored there: \c GRPC-SSL-OPTION-ERROR is raised for CA certificates of the
     manager with a \c verify_mode of the channel without \c SSL_VERIFY_PEER, for \c root_certs with manager options
-    that turn the verification off, and for \c root_certs together with CA certificates of the manager.
+    that turn the verification off, for \c root_certs together with CA certificates of the manager, and for a key with
+    the prefix \c ssl_ that is not an option of the manager, for example \c ssl_ca_cert_data.
 */
