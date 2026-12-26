@@ -76,7 +76,7 @@ server.registerHandler("MyService", "Feed",
     @code{.py}
 server.registerHandler("MyService", "Chat",
     sub(GrpcServerStream stream, hash<string, string> metadata) {
-        while (*hash<auto> msg = stream.read(60s)) {
+        while (exists (*hash<auto> msg = stream.read(60s))) {
             stream.write({"message": "Echo: " + msg.text, "status": 0});
         }
     });

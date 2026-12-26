@@ -404,6 +404,14 @@ events.stopEvents();
 
 /** @page grpcdataproviderreleasenotes GrpcDataProvider Release Notes
 
+    @section grpcdataprovider_v1_3 GrpcDataProvider Module Version 1.3
+    - <b>behaviour change</b>: @ref GrpcDataProvider::GrpcMethodDataProvider "GrpcMethodDataProvider" and
+      @ref GrpcDataProvider::GrpcReflectionClient "GrpcReflectionClient" now preserve empty hashes (`{}`) decoded from
+      streamed protobuf messages without fields (such as `google.protobuf.Empty`) or with all fields in unset `oneof`
+      groups, testing stream reads with `exists` (`while (exists (*hash<auto> msg = stream.read()))`) instead of
+      truthiness (`while (*hash<auto> msg = stream.read())`)
+      (<a href="https://github.com/qoretechnologies/qore/issues/10088">qore#10088</a>)
+
     @section grpcdataprovider_v1_2 GrpcDataProvider Module Version 1.2
     - @ref GrpcDataProvider::GrpcStreamErrorDataType "GrpcStreamErrorDataType" has its fields \c err and \c desc;
       it was made with a plain hash, which was taken as unknown options (qore#10125).

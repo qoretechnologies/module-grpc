@@ -40,7 +40,7 @@ public namespace Grpc {
     @code{.py}
 GrpcFrameBuffer fb();
 fb.add(chunk);
-while (*binary payload = fb.takeFrame()) {
+while (exists (*binary payload = fb.takeFrame())) {
     hash<auto> msg = schema.decode(type, payload);
 }
     @endcode

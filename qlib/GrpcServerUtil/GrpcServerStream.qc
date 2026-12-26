@@ -49,7 +49,7 @@ server.registerHandler("MyService", "ServerStream",
 server.registerHandler("MyService", "ClientStream",
     hash<auto> sub(GrpcServerStream stream, hash<string, string> metadata) {
         list<string> names;
-        while (*hash<auto> msg = stream.read()) {
+        while (exists (*hash<auto> msg = stream.read())) {
             names += msg.name;
         }
         return {"message": names.join(", "), "status": 0};
@@ -206,7 +206,12 @@ public class GrpcServerStream {
 
         @return the next decoded message hash, or NOTHING when all messages
         have been read (buffered mode) or on timeout/end-of-stream (live+async
-        mode)
+        mode).  Note that a valid protobuf message without fields (such as
+        `google.protobuf.Empty`) or with all fields in unset `oneof` groups
+        decodes to an empty hash (`{}`), which is false in Qore; callers must
+        test the return value with `exists` (e.g.
+        `while (exists (*hash<auto> msg = stream.read()))`) rather than
+        truthiness
 
         @throw HTTP-BODY-TOO-LARGE the request data buffered for the stream exceeded the request body size limit of
         the HTTP/2 listener; the rest of the request is discarded
@@ -250,7 +255,7 @@ public class GrpcServerStream {
         # incrementally.  A NOTHING sentinel on the Queue signals END_STREAM.
         while (True) {
             *hash<auto> msg = tryParseFrame();
-            if (msg) {
+            if (exists msg) {
                 return msg;
             }
             if (m_async_reads_done) {
@@ -292,7 +297,7 @@ public class GrpcServerStream {
                     # mid-frame); discard to prevent infinite loop.
                     m_async_reads_done = True;
                     *hash<auto> final_msg = tryParseFrame();
-                    if (!final_msg) {
+                    if (!exists final_msg) {
                         m_read_buf.clear();
                     }
                     return final_msg;

@@ -325,7 +325,7 @@ public class ArrowFlightServer {
             hash<string, string> metadata) {
         # Read first message to get descriptor
         *hash<auto> first = stream.read(30s);
-        if (!first) {
+        if (!exists first) {
             throw "GRPC-INVALID-ARGUMENT", "DoPut: no initial FlightData received";
         }
 
@@ -346,7 +346,7 @@ public class ArrowFlightServer {
             hash<string, string> metadata) {
         # Read first message to get descriptor
         *hash<auto> first = stream.read(30s);
-        if (!first) {
+        if (!exists first) {
             throw "GRPC-INVALID-ARGUMENT",
                 "DoExchange: no initial FlightData received";
         }
@@ -403,7 +403,7 @@ public class ArrowFlightServer {
             hash<string, string> metadata) {
         # Default handshake: echo back the payload
         *hash<auto> request = stream.read(30s);
-        if (request) {
+        if (exists request) {
             stream.write({
                 "protocol_version": request.protocol_version ?? 0,
                 "payload": request.payload ?? binary(),

@@ -222,7 +222,7 @@ public class GrpcMethodDataProvider inherits AbstractDataProvider {
             *hash<GrpcCallOptions> call_opts) {
         GrpcClientStream stream = client.serverStream(method_info.name, req, call_opts);
         list<hash<auto>> results = ();
-        while (*hash<auto> msg = stream.read()) {
+        while (exists (*hash<auto> msg = stream.read())) {
             results += msg;
         }
         hash<GrpcCallResult> result = stream.finish();
@@ -269,7 +269,7 @@ public class GrpcMethodDataProvider inherits AbstractDataProvider {
         sendMessages(stream, req);
         # Read all responses
         list<hash<auto>> results = ();
-        while (*hash<auto> msg = stream.read()) {
+        while (exists (*hash<auto> msg = stream.read())) {
             results += msg;
         }
         hash<GrpcCallResult> result = stream.finish();

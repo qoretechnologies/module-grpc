@@ -117,7 +117,7 @@ public class GrpcReflectionClient {
 
         # Read response
         *hash<auto> response = stream.read();
-        if (!response) {
+        if (!exists response) {
             throw "GRPC-REFLECTION-ERROR", "no response from reflection service";
         }
         stream.finish();
@@ -152,7 +152,7 @@ public class GrpcReflectionClient {
         stream.writesDone();
 
         *hash<auto> response = stream.read();
-        if (!response) {
+        if (!exists response) {
             throw "GRPC-REFLECTION-ERROR", "no response from reflection service";
         }
         stream.finish();

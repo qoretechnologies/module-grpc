@@ -99,7 +99,7 @@ public class ArrowFlightStreamReader {
 
         while (True) {
             *hash<auto> flight_data = m_stream.read(timeout);
-            if (!flight_data) {
+            if (!exists flight_data) {
                 if (m_stream.readsDone()) {
                     m_done = True;
                 }
@@ -172,7 +172,7 @@ public class ArrowFlightStreamReader {
     private readSchemaMessage() {
         m_schema_read = True;
         *hash<auto> flight_data = m_stream.read(30s);
-        if (!flight_data) {
+        if (!exists flight_data) {
             return;
         }
 

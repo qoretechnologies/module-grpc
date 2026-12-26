@@ -119,7 +119,7 @@ server.registerHandler("Items", "ListItems",
     @code{.py}
 server.registerHandler("Chat", "Send",
     sub(GrpcServerStream stream, hash<string, string> metadata) {
-        while (*hash<auto> msg = stream.read(30s)) {
+        while (exists (*hash<auto> msg = stream.read(30s))) {
             # Process each message and respond immediately
             stream.write({"text": "Echo: " + msg.text});
         }
@@ -135,7 +135,7 @@ server.registerHandler("Chat", "Send",
 server.registerHandler("Upload", "Send",
     hash<auto> sub(GrpcServerStream stream, hash<string, string> metadata) {
         int count = 0;
-        while (*hash<auto> msg = stream.read()) {
+        while (exists (*hash<auto> msg = stream.read())) {
             ++count;
         }
         return {"total": count};
@@ -171,6 +171,12 @@ GrpcChannel channel("https://localhost:" + port, <GrpcChannelOptions>{
 /** @page grpcserverutilreleasenotes GrpcServerUtil Release Notes
 
     @section grpcserverutil_v1_3 GrpcServerUtil Module Version 1.3
+    - <b>behaviour change</b>: @ref Grpc::GrpcServerStream::read() "GrpcServerStream::read()" now returns an empty hash
+      (`{}`) for a protobuf message without fields (such as `google.protobuf.Empty`) or with all fields in unset
+      `oneof` groups, instead of skipping it; because `{}` is false in Qore, server handlers using the old loop
+      `while (*hash<auto> msg = stream.read())` will stop at the first empty message and must use
+      `while (exists (*hash<auto> msg = stream.read()))` instead
+      (<a href="https://github.com/qoretechnologies/qore/issues/10088">qore#10088</a>)
     - a secure port verifies the certificates of clients: \c root_certs gives the root CA certificates in which their
       chains must end, and \c require_client_auth refuses a client without one; before, both options had no effect
     - a TLS option that a secure port cannot apply, and a missing \c server_cert or \c server_key or one that is not

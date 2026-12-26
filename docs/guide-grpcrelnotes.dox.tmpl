@@ -35,6 +35,13 @@
       or turn the verification off explicitly.  Code that is restricted from the file system and was lent a
       \c flights:// connection can use it only with the URL and the options of its creator, as with the other
       connections that have options for files
+    - <b>behaviour change</b>: @ref Grpc::GrpcServerStream::read() "GrpcServerStream::read()",
+      @ref Grpc::GrpcClientStream::read() "GrpcClientStream::read()", and the module's stream readers now return an
+      empty hash (`{}`) for a protobuf message without fields (such as `google.protobuf.Empty`) or with all fields in
+      unset `oneof` groups, instead of skipping it; because `{}` is false in Qore, callers using the old truthiness
+      loop `while (*hash<auto> msg = stream.read())` will stop at the first empty message and must use
+      `while (exists (*hash<auto> msg = stream.read()))` instead
+      (<a href="https://github.com/qoretechnologies/qore/issues/10088">qore#10088</a>)
 
     @section grpc_v1_0 grpc Module Version 1.0
     - initial release

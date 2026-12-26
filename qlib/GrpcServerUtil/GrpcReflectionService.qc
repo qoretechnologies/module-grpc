@@ -223,7 +223,7 @@ public class GrpcReflectionService {
                 throw "GRPC-DEADLINE-EXCEEDED", "the reflection call takes too long";
             }
             *hash<auto> req = stream.read(milliseconds(min(remaining_ms, 30000)));
-            if (!req) {
+            if (!exists req) {
                 if (!stream.readsDone() && now_us() >= end) {
                     continue;
                 }
