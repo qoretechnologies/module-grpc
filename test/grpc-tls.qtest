@@ -57,25 +57,37 @@ class TestCa {
         client_key = read("client.key");
     }
 
-    private issue(string leaf, int serial, string usage) {
+    #! Issues a certificate
+    /** @param leaf the name of the files
+        @param serial the serial number
+        @param usage the extended key usage, or "CA" for an intermediate CA certificate
+        @param names the subject alternative names
+        @param issuer the name of the files of the issuer
+    */
+    issue(string leaf, int serial, string usage, string names = "IP:127.0.0.1,IP:::1", string issuer = "ca") {
         write(leaf + ".cnf", sprintf("[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = %s %s\n", name, leaf));
-        write(leaf + ".ext", sprintf("[v3]\nbasicConstraints = critical,CA:FALSE\nextendedKeyUsage = %s\n"
-            "subjectAltName = IP:127.0.0.1,IP:::1\nauthorityKeyIdentifier = keyid:always\n", usage));
+        write(leaf + ".ext", "[v3]\nauthorityKeyIdentifier = keyid:always\n" + (usage == "CA"
+            ? "basicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n"
+                "subjectKeyIdentifier = hash\n"
+            : sprintf("basicConstraints = critical,CA:FALSE\nextendedKeyUsage = %s\nsubjectAltName = %s\n", usage,
+                names)));
         run(sprintf("req -config %s -new -newkey rsa:2048 -nodes -keyout %s -out %s", path(leaf + ".cnf"),
             path(leaf + ".key"), path(leaf + ".csr")));
         run(sprintf("x509 -req -in %s -CA %s -CAkey %s -set_serial %d -out %s -days 2 -extfile %s -extensions v3",
-            path(leaf + ".csr"), path("ca.pem"), path("ca.key"), serial, path(leaf + ".pem"), path(leaf + ".ext")));
+            path(leaf + ".csr"), path(issuer + ".pem"), path(issuer + ".key"), serial, path(leaf + ".pem"), path(leaf + ".ext")));
     }
 
     private string file(string n) {
         return dir + "/" + name + "-" + n;
     }
 
-    private string path(string n) {
+    #! Returns the path of a file, quoted for the shell
+    string path(string n) {
         return "'" + replace(file(n), "'", "'\\''") + "'";
     }
 
-    private string read(string n) {
+    #! Returns the text of a file
+    string read(string n) {
         return ReadOnlyFile::readTextFile(file(n));
     }
 
@@ -115,6 +127,8 @@ public class GrpcTlsTest inherits QUnit::Test {
         addTestCase("listeners with the same port", \samePortTest());
         addTestCase("ports added by several threads", \concurrentPortsTest());
         addTestCase("root certificates of a channel", \channelRootsTest());
+        addTestCase("the name in the certificate of a server", \serverNameTest());
+        addTestCase("certificate chains in one text", \chainTest());
         addTestCase("types and forms of keys", \keyTypesTest());
         addTestCase("options of a secure port that are refused", \serverOptionsTest());
         addTestCase("options of a channel that are refused", \channelOptionsTest());
@@ -302,6 +316,7 @@ public class GrpcTlsTest inherits QUnit::Test {
         on_exit server.shutdown();
         list<int> open = ();
         list<int> admitted = ();
+        int answered = 0;
         while (!secure.empty()) {
             int port = secure.get();
             if (call(sprintf("http://127.0.0.1:%d", port)) != Refused) {
@@ -310,10 +325,72 @@ public class GrpcTlsTest inherits QUnit::Test {
             if (call(sprintf("https://127.0.0.1:%d", port)) != Refused) {
                 admitted += port;
             }
+            assertEq(answered, calls.getCount(), "no handler was called");
+            assertEq("hello x", call(sprintf("https://127.0.0.1:%d", port), channelOptions(clients)),
+                "a right certificate");
+            assertEq(++answered, calls.getCount());
         }
         assertEq((), open, "secure ports that take a call without TLS");
         assertEq((), admitted, "secure ports that take a call without a client certificate");
-        assertEq(0, calls.getCount());
+        assertEq(threads * ports, answered);
+    }
+
+    #! A server whose certificate is issued by the right CA for another name is refused
+    serverNameTest() {
+        int serial = 10;
+        foreach hash<auto> i in ({
+            "right": {"names": "IP:127.0.0.1", "answer": "hello x"},
+            "address": {"names": "IP:127.0.0.2", "answer": Refused},
+            "host": {"names": "DNS:server.example.com", "answer": Refused},
+        }.pairIterator()) {
+            string leaf = "name-" + i.key;
+            server_ca.issue(leaf, ++serial, "serverAuth", i.value.names);
+            Counter calls();
+            GrpcServer server = getServer(calls);
+            int port = server.addSecurePort("127.0.0.1:0", <GrpcSslOptions>{
+                "server_cert": server_ca.read(leaf + ".pem"),
+                "server_key": server_ca.read(leaf + ".key"),
+            });
+            server.start();
+            on_exit server.shutdown();
+            string url = sprintf("https://127.0.0.1:%d", port);
+            assertEq(i.value.answer, call(url, channelOptions()), i.key);
+            assertEq(i.value.answer == Refused ? 0 : 1, calls.getCount(), i.key + ": calls of the handler");
+        }
+    }
+
+    #! A server and a client send the intermediate CA certificates that follow their own one
+    chainTest() {
+        TestCa ca(dir.path, "chain");
+        ca.issue("inter", 11, "CA");
+        ca.issue("server-leaf", 12, "serverAuth", "IP:127.0.0.1", "inter");
+        ca.issue("client-leaf", 13, "clientAuth", "IP:127.0.0.1", "inter");
+        string inter = ca.read("inter.pem");
+        # with and without the intermediate certificate of the server
+        foreach string more in ((inter, "")) {
+            Counter calls();
+            GrpcServer server = getServer(calls);
+            int port = server.addSecurePort("127.0.0.1:0", <GrpcSslOptions>{
+                "server_cert": ca.read("server-leaf.pem") + more,
+                "server_key": ca.read("server-leaf.key"),
+                "root_certs": ca.ca,
+                "require_client_auth": True,
+            });
+            server.start();
+            on_exit server.shutdown();
+            string url = sprintf("https://127.0.0.1:%d", port);
+            code connect = string sub (string client_more) {
+                return call(url, <GrpcSslOptions>{
+                    "root_certs": ca.ca,
+                    "client_cert": ca.read("client-leaf.pem") + client_more,
+                    "client_key": ca.read("client-leaf.key"),
+                });
+            };
+            assertEq(more ? "hello x" : Refused, connect(inter), "the client sends the chain");
+            assertEq(more ? 1 : 0, calls.getCount());
+            assertEq(Refused, connect(""), "the client sends only its own certificate");
+            assertEq(more ? 1 : 0, calls.getCount());
+        }
     }
 
     channelRootsTest() {
@@ -425,6 +502,23 @@ public class GrpcTlsTest inherits QUnit::Test {
                 "client_key": pairs{i.key}.key,
             }), i.key);
         }
+
+        # a key with a password cannot be used
+        string encrypted = getText("rsa-enc.key", sprintf("pkcs8 -topk8 -in '%s/rsa.key' -passout pass:test -out ",
+            replace(dir.path, "'", "'\\''")) + "%s");
+        assertRegex("ENCRYPTED PRIVATE KEY", encrypted);
+        assertThrows("GRPC-SSL-OPTION-ERROR", "\"server_key\" option is not valid", sub () {
+            new GrpcServer(schema).addSecurePort("127.0.0.1:0", <GrpcSslOptions>{
+                "server_cert": pairs.rsa.cert,
+                "server_key": encrypted,
+            });
+        });
+        assertThrows("GRPC-SSL-OPTION-ERROR", "\"client_key\" option is not valid", sub () {
+            new GrpcChannel("https://127.0.0.1:1", <GrpcChannelOptions>{"ssl": <GrpcSslOptions>{
+                "client_cert": pairs.rsa.cert,
+                "client_key": encrypted,
+            }});
+        });
 
         foreach list<string> names in ((
             ("ec", "ec-other"), ("ec-short", "ec-other"), ("ec", "rsa"), ("rsa", "ec"), ("ed25519", "ed25519-other"),
