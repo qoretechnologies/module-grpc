@@ -60,7 +60,7 @@ public class GrpcChannel {
         @throw GRPC-SSL-OPTION-ERROR a TLS option cannot be applied: it applies only to a server (\c server_cert,
         \c server_key, \c require_client_auth), the target has no TLS, \c client_cert is given without \c client_key
         or the reverse, or they do not belong together, \c root_certs is given with a \c verify_mode that does not
-        verify the server, or a certificate or key is not valid
+        verify the server, or the first certificate of a text or a key is not valid
 
         @note For a target that starts with \c "https:" in lower case and no TLS verification configuration, all
         certificates are accepted, including self-signed ones; this is convenient for a local test server but must

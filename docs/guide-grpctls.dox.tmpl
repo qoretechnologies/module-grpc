@@ -77,8 +77,9 @@ GrpcChannel channel("https://localhost:" + port, <GrpcChannelOptions>{
     option for a password.
 
     An option that cannot be applied raises \c GRPC-SSL-OPTION-ERROR when the port is added or the channel is created,
-    also a key that is not the key of its certificate, and an option for a target without TLS.  An option
-    of the other side that asks for nothing (an empty text, @ref False or \c SSL_VERIFY_NONE) is accepted.  A target without a scheme (ex: \c "host:50051") is reached with TLS.
+    also a key that is not the key of its certificate, and an option for a target without TLS.  An option of the other
+    side that asks for nothing (an empty text, @ref False or \c SSL_VERIFY_NONE) is accepted.  A target without a
+    scheme (ex: \c "host:50051") is reached with TLS.
 
     A key of a type that %Qore cannot sign certificates with (ex: Ed448, or RSA-PSS for another hash than SHA-256) is
     refused for a certificate with an EC, RSA or Ed25519 key; with a certificate of another type, a wrong key is not

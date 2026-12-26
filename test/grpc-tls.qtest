@@ -121,6 +121,9 @@ public class GrpcTlsTest inherits QUnit::Test {
 
         #! the errors of a refused TLS connection
         const Refusal = "SOCKET-SSL-ERROR|HTTP2-CONNECTION-CLOSED";
+
+        #! the error of a client that refuses the certificate of the server
+        const NotVerified = "certificate verify failed";
     }
 
     constructor() : Test("GrpcTls", "1.0", \ARGV) {
@@ -262,6 +265,7 @@ public class GrpcTlsTest inherits QUnit::Test {
             try {
                 return (map $1.type, client.listActions())[0] ?? "none";
             } catch (hash<ExceptionInfo> ex) {
+                assertRegex(Refusal, ex.err + ": " + ex.desc);
                 return Refused;
             }
         };
@@ -328,7 +332,9 @@ public class GrpcTlsTest inherits QUnit::Test {
         int answered = 0;
         while (!secure.empty()) {
             int port = secure.get();
-            if (call(sprintf("http://127.0.0.1:%d", port)) != Refused) {
+            # the server closes a connection without TLS, which can also be reset
+            if (call(sprintf("http://127.0.0.1:%d", port), NOTHING,
+                    Refusal + "|SOCKET-RECV-ERROR|SOCKET-SEND-ERROR") != Refused) {
                 open += port;
             }
             if (call(sprintf("https://127.0.0.1:%d", port)) != Refused) {
@@ -345,6 +351,36 @@ public class GrpcTlsTest inherits QUnit::Test {
     }
 
     #! A server whose certificate is issued by the right CA for another name is refused
+    #! Adds a secure port on 127.0.0.1, and for a host name also on ::1 if the machine has this address
+    private int addNamePorts(GrpcServer server, string host, hash<GrpcSslOptions> opts) {
+        int port = server.addSecurePort("127.0.0.1:0", opts);
+        if (host != "localhost" || !hasIpv6Loopback()) {
+            return port;
+        }
+        # another process can have the same port on ::1
+        foreach int i in (xrange(20)) {
+            try {
+                server.addSecurePort(sprintf("[::1]:%d", port), opts);
+                return port;
+            } catch (hash<ExceptionInfo> ex) {
+                assertEq("GRPC-BIND-ERROR", ex.err, ex.desc);
+            }
+            port = server.addSecurePort("127.0.0.1:0", opts);
+        }
+        throw "TEST-ERROR", "no port is free on both loopback addresses";
+    }
+
+    #! Returns True if a server can listen on ::1
+    private bool hasIpv6Loopback() {
+        try {
+            Socket s();
+            s.bindINET("::1", "0", False, AF_INET6);
+            return True;
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
+    }
+
     serverNameTest() {
         int serial = 10;
         foreach hash<auto> i in ({
@@ -358,20 +394,10 @@ public class GrpcTlsTest inherits QUnit::Test {
             server_ca.issue(leaf, serial, "serverAuth", i.value.names);
             Counter calls();
             GrpcServer server = getServer(calls);
-            hash<GrpcSslOptions> opts = <GrpcSslOptions>{
+            int port = addNamePorts(server, i.value.host, <GrpcSslOptions>{
                 "server_cert": server_ca.read(leaf + ".pem"),
                 "server_key": server_ca.read(leaf + ".key"),
-            };
-            int port = server.addSecurePort("127.0.0.1:0", opts);
-            if (i.value.host == "localhost") {
-                # the name can give either address
-                try {
-                    server.addSecurePort(sprintf("[::1]:%d", port), opts);
-                } catch (hash<ExceptionInfo> ex) {
-                    assertEq("GRPC-BIND-ERROR", ex.err);
-                    testSkip("the port cannot be bound on ::1: " + ex.desc);
-                }
-            }
+            });
             server.start();
             on_exit server.shutdown();
             string url = sprintf("https://%s:%d", i.value.host, port);
@@ -400,12 +426,14 @@ public class GrpcTlsTest inherits QUnit::Test {
             server.start();
             on_exit server.shutdown();
             string url = sprintf("https://127.0.0.1:%d", port);
+            # without the intermediate certificate of the server, the client refuses it
+            string reason = more ? Refusal : NotVerified;
             code connect = string sub (string client_more) {
                 return call(url, <GrpcSslOptions>{
                     "root_certs": ca.ca,
                     "client_cert": ca.read("client-leaf.pem") + client_more,
                     "client_key": ca.read("client-leaf.key"),
-                });
+                }, reason);
             };
             assertEq(more ? "hello x" : Refused, connect(inter), "the client sends the chain");
             assertEq(more ? 1 : 0, calls.getCount());
@@ -429,18 +457,20 @@ public class GrpcTlsTest inherits QUnit::Test {
         assertEq("hello x", call(url), "no verification by default");
         assertEq("hello x", call(url, <GrpcSslOptions>{"verify_mode": SSL_VERIFY_NONE}));
         assertEq(6, calls.getCount());
-        assertEq(Refused, call(url, <GrpcSslOptions>{"root_certs": other.ca}), "another CA");
-        assertEq(Refused, call(url, <GrpcSslOptions>{"verify_mode": SSL_VERIFY_PEER}), "the CAs of the system");
+        assertEq(Refused, call(url, <GrpcSslOptions>{"root_certs": other.ca}, NotVerified), "another CA");
+        assertEq(Refused, call(url, <GrpcSslOptions>{"verify_mode": SSL_VERIFY_PEER}, NotVerified),
+            "the CAs of the system");
         assertEq("hello x", call(url, <GrpcSslOptions>{"root_certs": server_ca.ca,
             "verify_mode": SSL_VERIFY_FAIL_IF_NO_PEER_CERT}));
         assertEq(Refused, call(url, <GrpcSslOptions>{"root_certs": other.ca,
-            "verify_mode": SSL_VERIFY_FAIL_IF_NO_PEER_CERT}));
+            "verify_mode": SSL_VERIFY_FAIL_IF_NO_PEER_CERT}, NotVerified));
         assertEq(7, calls.getCount());
 
         # a target without a scheme is reached with TLS
         string target = sprintf("127.0.0.1:%d", port);
         assertEq("hello x", call(target, <GrpcSslOptions>{"root_certs": server_ca.ca}), "no scheme");
-        assertEq(Refused, call(target, <GrpcSslOptions>{"root_certs": other.ca}), "no scheme, another CA");
+        assertEq(Refused, call(target, <GrpcSslOptions>{"root_certs": other.ca}, NotVerified),
+            "no scheme, another CA");
         assertEq("hello x", call(target, <GrpcSslOptions>{"verify_mode": SSL_VERIFY_NONE}),
             "no scheme, no verification");
         assertEq(9, calls.getCount());
@@ -448,8 +478,8 @@ public class GrpcTlsTest inherits QUnit::Test {
         TlsVerifyMode mode = get_global_tls_verify_mode();
         set_global_tls_verify_mode(TlsVerifyMode::Strict);
         on_exit set_global_tls_verify_mode(mode);
-        assertEq(Refused, call(target), "no scheme, no options");
-        assertEq(Refused, call(replace(url, "https", "HTTPS")), "HTTPS, no options");
+        assertEq(Refused, call(target, NOTHING, NotVerified), "no scheme, no options");
+        assertEq(Refused, call(replace(url, "https", "HTTPS"), NOTHING, NotVerified), "HTTPS, no options");
         assertEq("hello x", call(url), "https, no options");
         assertEq(10, calls.getCount());
 

@@ -230,8 +230,8 @@ public class GrpcServerAsync inherits HttpServerAsyncIo::HttpAsyncTarget {
         @throw GRPC-BIND-ERROR the address cannot be bound or the socket cannot listen; the message names the system
         error and its error number
         @throw GRPC-SSL-OPTION-ERROR an option is missing, or is one that applies only to a channel (\c client_cert,
-        \c client_key and \c verify_mode), or a certificate or key is not valid, or \c server_key is
-        not the key of \c server_cert; no port is bound
+        \c client_key and \c verify_mode), or the first certificate of a text or a key is not valid, or
+        \c server_key is not the key of \c server_cert; no port is bound
     */
     int addSecurePort(string addr, hash<GrpcSslOptions> ssl) {
         hash<auto> config = getListenerTls(ssl);
