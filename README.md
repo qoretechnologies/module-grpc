@@ -98,7 +98,7 @@ server.wait();
 ```qore
 # Client
 GrpcClientStream stream = client.serverStream("ListItems", {"category": "books"});
-while (*hash<auto> item = stream.read(5s)) {
+while (exists (*hash<auto> item = stream.read(5s))) {
     printf("Item: %y\n", item);
 }
 hash<GrpcCallResult> result = stream.finish();
@@ -125,7 +125,7 @@ hash<GrpcCallResult> result = stream.finish();
 server.registerHandler("MyService", "Upload",
     hash<auto> sub(GrpcServerStream stream, hash<string, string> metadata) {
         int count = 0;
-        while (*hash<auto> msg = stream.read()) {
+        while (exists (*hash<auto> msg = stream.read())) {
             ++count;
         }
         return {"total": count};
@@ -155,7 +155,7 @@ hash<GrpcCallResult> result = stream.finish();
 # Server handler - echo each message immediately
 server.registerHandler("MyService", "Chat",
     sub(GrpcServerStream stream, hash<string, string> metadata) {
-        while (*hash<auto> msg = stream.read()) {
+        while (exists (*hash<auto> msg = stream.read())) {
             stream.write({"text": "Echo: " + msg.text});
         }
     });

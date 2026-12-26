@@ -13,7 +13,7 @@
     @code{.py}
 # Client
 GrpcClientStream stream = client.serverStream("ListItems", {"category": "books"});
-while (*hash<auto> item = stream.read(5s)) {
+while (exists (*hash<auto> item = stream.read(5s))) {
     printf("Item: %y\n", item);
 }
 hash<GrpcCallResult> result = stream.finish();
@@ -43,7 +43,7 @@ hash<GrpcCallResult> result = stream.finish();
 server.registerHandler("MyService", "UploadData",
     hash<auto> sub(GrpcServerStream stream, hash<string, string> metadata) {
         list<string> chunks = ();
-        while (*hash<auto> msg = stream.read()) {
+        while (exists (*hash<auto> msg = stream.read())) {
             chunks += msg.chunk;
         }
         return {"total_chunks": chunks.size()};
@@ -60,7 +60,7 @@ GrpcClientStream stream = client.bidiStream("Chat");
 stream.write({"text": "Hello"});
 stream.write({"text": "How are you?"});
 stream.writesDone();
-while (*hash<auto> msg = stream.read(5s)) {
+while (exists (*hash<auto> msg = stream.read(5s))) {
     printf("Reply: %s\n", msg.text);
 }
 hash<GrpcCallResult> result = stream.finish();
@@ -68,7 +68,7 @@ hash<GrpcCallResult> result = stream.finish();
 # Server handler
 server.registerHandler("MyService", "Chat",
     sub(GrpcServerStream stream, hash<string, string> metadata) {
-        while (*hash<auto> msg = stream.read()) {
+        while (exists (*hash<auto> msg = stream.read())) {
             stream.write({"text": "Echo: " + msg.text});
         }
     });

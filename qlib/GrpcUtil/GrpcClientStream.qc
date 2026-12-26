@@ -32,7 +32,7 @@ public namespace Grpc {
     @code{.py}
 GrpcClientStream stream = client.serverStream("ServerStream", {"name": "World"});
 *hash<auto> msg;
-while (msg = stream.read()) {
+while (exists (msg = stream.read())) {
     printf("Received: %y\n", msg);
 }
 hash<GrpcCallResult> result = stream.finish();
@@ -121,7 +121,14 @@ public class GrpcClientStream {
 
     #! Read the next message from the stream
     /** @param timeout optional read timeout
-        @return a decoded message hash, or NOTHING if the stream has ended
+        @return a decoded message hash, or NOTHING if the stream has ended or
+        the read timed out (call @ref readsDone() to distinguish end-of-stream
+        from a timeout).  Note that a valid protobuf message without fields
+        (such as `google.protobuf.Empty`) or with all fields in unset `oneof`
+        groups decodes to an empty hash (`{}`), which is false in Qore;
+        callers must test the return value with `exists` (e.g.
+        `while (exists (*hash<auto> msg = stream.read()))`) rather than
+        truthiness
 
         @throw GRPC-STREAM-ERROR if a stream error occurs
         @throw GRPC-RESOURCE-EXHAUSTED if the message exceeds the maximum message size; the stream is cancelled, and
@@ -135,16 +142,15 @@ public class GrpcClientStream {
     /** @param timeout the read timeout; 0 reads only what has arrived already
     */
     private *hash<auto> readIntern(timeout timeout) {
-        if (m_reads_done) {
-            return NOTHING;
-        }
-
         while (True) {
             # Try to parse a complete gRPC frame from buffer
             *hash<auto> msg = tryParseFrame();
-            if (msg) {
+            if (exists msg) {
                 m_last_body = msg;
                 return msg;
+            }
+            if (m_reads_done) {
+                return NOTHING;
             }
 
             # Need more data
@@ -156,10 +162,13 @@ public class GrpcClientStream {
             if (data.typeCode() == NT_HASH) {
                 if (data.end_stream) {
                     m_reads_done = True;
-                    # Try to parse remaining buffer
+                    # Try to parse remaining buffer; leave any further complete frames
+                    # for subsequent read() calls and discard only an unrecoverable partial frame
                     *hash<auto> remaining = tryParseFrame();
-                    if (remaining) {
+                    if (exists remaining) {
                         m_last_body = remaining;
+                    } else {
+                        m_read_buf.clear();
                     }
                     return remaining;
                 }
@@ -321,11 +330,12 @@ public class GrpcClientStream {
         # Drain remaining messages — catch errors so we can still return status
         *hash<ExceptionInfo> drain_error;
         try {
-            while (!m_reads_done) {
+            while (!readsDone()) {
                 read();
             }
         } catch (hash<ExceptionInfo> ex) {
             m_reads_done = True;
+            m_read_buf.clear();
             drain_error = ex;
         }
 
@@ -353,16 +363,17 @@ public class GrpcClientStream {
         }
         try {
             # a status of the server that has arrived tells more than the error of the send
-            while (!m_reads_done) {
-                if (!readIntern(0s)) {
+            while (!readsDone()) {
+                if (!exists readIntern(0s)) {
                     break;
                 }
             }
         } catch (hash<ExceptionInfo> ex) {
             m_reads_done = True;
+            m_read_buf.clear();
             m_error = m_error ?? ex;
         }
-        if (!m_reads_done) {
+        if (!readsDone()) {
             m_error = m_error ?? error;
         }
     }
@@ -371,7 +382,7 @@ public class GrpcClientStream {
     /** @return True if reads are done and no more data will arrive
     */
     bool readsDone() {
-        return m_reads_done;
+        return m_reads_done && !m_read_buf.hasFrame();
     }
 
     #! Cancel the stream
@@ -385,6 +396,7 @@ public class GrpcClientStream {
             m_cancelled = True;
         }
         m_reads_done = True;
+        m_read_buf.clear();
         m_stream.cancel();
     }
 
