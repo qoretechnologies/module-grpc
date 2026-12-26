@@ -74,7 +74,8 @@ class TestCa {
         run(sprintf("req -config %s -new -newkey rsa:2048 -nodes -keyout %s -out %s", path(leaf + ".cnf"),
             path(leaf + ".key"), path(leaf + ".csr")));
         run(sprintf("x509 -req -in %s -CA %s -CAkey %s -set_serial %d -out %s -days 2 -extfile %s -extensions v3",
-            path(leaf + ".csr"), path(issuer + ".pem"), path(issuer + ".key"), serial, path(leaf + ".pem"), path(leaf + ".ext")));
+            path(leaf + ".csr"), path(issuer + ".pem"), path(issuer + ".key"), serial, path(leaf + ".pem"),
+            path(leaf + ".ext")));
     }
 
     private string file(string n) {
@@ -117,6 +118,9 @@ public class GrpcTlsTest inherits QUnit::Test {
         TestCa other;
 
         const Refused = "refused";
+
+        #! the errors of a refused TLS connection
+        const Refusal = "SOCKET-SSL-ERROR|HTTP2-CONNECTION-CLOSED";
     }
 
     constructor() : Test("GrpcTls", "1.0", \ARGV) {
@@ -158,16 +162,21 @@ public class GrpcTlsTest inherits QUnit::Test {
             + (ca ? {"client_cert": ca.client_cert, "client_key": ca.client_key} : {}));
     }
 
-    #! Returns the answer to a call on a new channel, or "refused"
-    private string call(string url, *hash<GrpcSslOptions> ssl) {
+    #! Returns the answer to a call on a new channel, or "refused" if the TLS connection was refused
+    /** A refusal by the client has the reason in the error; one by the server is a TLS alert, or the connection is
+        closed before the client reads it.  A timeout is no refusal
+    */
+    private string call(string url, *hash<GrpcSslOptions> ssl, string reason = Refusal) {
         GrpcChannel channel(url, <GrpcChannelOptions>{"ssl": ssl});
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
         try {
             hash<GrpcCallResult> rv = client.call("UnaryCall", {"name": "x"}, <GrpcCallOptions>{"timeout_ms": 30000});
-            return rv.status_code == GRPC_STATUS_OK ? rv.body.message : Refused;
+            assertEq(GRPC_STATUS_OK, rv.status_code, rv.status_message);
+            return rv.body.message;
         } catch (hash<ExceptionInfo> ex) {
             assertEq("GRPC-ERROR", ex.err, ex.desc);
+            assertRegex(reason, ex.desc);
             return Refused;
         }
     }
@@ -339,23 +348,35 @@ public class GrpcTlsTest inherits QUnit::Test {
     serverNameTest() {
         int serial = 10;
         foreach hash<auto> i in ({
-            "right": {"names": "IP:127.0.0.1", "answer": "hello x"},
-            "address": {"names": "IP:127.0.0.2", "answer": Refused},
-            "host": {"names": "DNS:server.example.com", "answer": Refused},
+            "right address": {"host": "127.0.0.1", "names": "IP:127.0.0.1"},
+            "wrong address": {"host": "127.0.0.1", "names": "IP:127.0.0.2", "error": "IP address mismatch"},
+            "host name only": {"host": "127.0.0.1", "names": "DNS:localhost", "error": "IP address mismatch"},
+            "right host name": {"host": "localhost", "names": "DNS:localhost"},
+            "wrong host name": {"host": "localhost", "names": "DNS:server.example.com", "error": "hostname mismatch"},
         }.pairIterator()) {
-            string leaf = "name-" + i.key;
-            server_ca.issue(leaf, ++serial, "serverAuth", i.value.names);
+            string leaf = "name-" + ++serial;
+            server_ca.issue(leaf, serial, "serverAuth", i.value.names);
             Counter calls();
             GrpcServer server = getServer(calls);
-            int port = server.addSecurePort("127.0.0.1:0", <GrpcSslOptions>{
+            hash<GrpcSslOptions> opts = <GrpcSslOptions>{
                 "server_cert": server_ca.read(leaf + ".pem"),
                 "server_key": server_ca.read(leaf + ".key"),
-            });
+            };
+            int port = server.addSecurePort("127.0.0.1:0", opts);
+            if (i.value.host == "localhost") {
+                # the name can give either address
+                try {
+                    server.addSecurePort(sprintf("[::1]:%d", port), opts);
+                } catch (hash<ExceptionInfo> ex) {
+                    assertEq("GRPC-BIND-ERROR", ex.err);
+                    testSkip("the port cannot be bound on ::1: " + ex.desc);
+                }
+            }
             server.start();
             on_exit server.shutdown();
-            string url = sprintf("https://127.0.0.1:%d", port);
-            assertEq(i.value.answer, call(url, channelOptions()), i.key);
-            assertEq(i.value.answer == Refused ? 0 : 1, calls.getCount(), i.key + ": calls of the handler");
+            string url = sprintf("https://%s:%d", i.value.host, port);
+            assertEq(i.value.error ? Refused : "hello x", call(url, channelOptions(), i.value.error ?? Refusal), i.key);
+            assertEq(i.value.error ? 0 : 1, calls.getCount(), i.key + ": calls of the handler");
         }
     }
 
