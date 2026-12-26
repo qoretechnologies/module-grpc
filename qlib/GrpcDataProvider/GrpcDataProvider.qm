@@ -33,7 +33,7 @@
 %requires GrpcUtil
 
 module GrpcDataProvider {
-    version = "1.1";
+    version = "1.2";
     desc = "User module providing a data provider API for gRPC services";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-grpc";
@@ -403,6 +403,10 @@ events.stopEvents();
 */
 
 /** @page grpcdataproviderreleasenotes GrpcDataProvider Release Notes
+
+    @section grpcdataprovider_v1_2 GrpcDataProvider Module Version 1.2
+    - @ref GrpcDataProvider::GrpcStreamErrorDataType "GrpcStreamErrorDataType" has its fields \c err and \c desc;
+      it was made with a plain hash, which was taken as unknown options (qore#10125).
 
     @section grpcdataprovider_v1_1 GrpcDataProvider Module Version 1.1
     - a client-streaming or bidirectional call is cancelled if one of its messages cannot be sent; before, the server

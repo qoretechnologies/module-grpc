@@ -186,6 +186,7 @@ public class ArrowFlightDataProviderTest inherits QUnit::Test {
     constructor() : Test("ArrowFlightDataProviderTest", "1.0") {
         # Factory and module tests
         addTestCase("factory discovery", \testFactoryDiscovery());
+        addTestCase("stream error type fields", \testStreamErrorTypeFields());
         addTestCase("factory instantiation", \testFactoryInstantiation());
         addTestCase("connection scheme", \testConnectionScheme());
 
@@ -794,6 +795,20 @@ public class ArrowFlightDataProviderTest inherits QUnit::Test {
             }
         }
         assertTrue(got_error, "received error event");
+    }
+
+    #! The data type of stream errors has its fields (qore#10125)
+    testStreamErrorTypeFields() {
+        hash<string, AbstractDataField> fields = ArrowFlightDataProvider::FlightStreamErrorDataType.getFields();
+        assertEq(("err", "desc"), keys fields);
+        assertEq("string", fields.err.getType().getBaseTypeName());
+        assertEq("string", fields.desc.getType().getBaseTypeName());
+        # an error event is accepted with its fields
+        hash<auto> ev = ArrowFlightDataProvider::FlightStreamErrorDataType.acceptsValue({
+            "err": "INVENTED-ERROR",
+            "desc": "invented",
+        });
+        assertEq("INVENTED-ERROR", ev.err);
     }
 }
 

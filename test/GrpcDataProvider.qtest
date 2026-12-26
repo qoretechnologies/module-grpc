@@ -80,6 +80,7 @@ service ChoiceService {
 
         # Factory tests
         addTestCase("factory info", \testFactoryInfo());
+        addTestCase("stream error type fields", \testStreamErrorTypeFields());
         addTestCase("factory create provider", \testFactoryCreateProvider());
 
         # Connection tests
@@ -1308,6 +1309,20 @@ service ChoiceService {
 
         # isActive should be False after stream ends
         assertFalse(typed_prov.isActive());
+    }
+
+    #! The data type of stream errors has its fields (qore#10125)
+    testStreamErrorTypeFields() {
+        hash<string, AbstractDataField> fields = GrpcDataProvider::GrpcStreamErrorDataType.getFields();
+        assertEq(("err", "desc"), keys fields);
+        assertEq("string", fields.err.getType().getBaseTypeName());
+        assertEq("string", fields.desc.getType().getBaseTypeName());
+        # an error event is accepted with its fields
+        hash<auto> ev = GrpcDataProvider::GrpcStreamErrorDataType.acceptsValue({
+            "err": "INVENTED-ERROR",
+            "desc": "invented",
+        });
+        assertEq("INVENTED-ERROR", ev.err);
     }
 }
 

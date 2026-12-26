@@ -40,7 +40,7 @@ public namespace GrpcDataProvider {
     public const MESSAGE_GRPC_STREAM_SEND = "grpc-stream-send";
 
     #! Data type for stream error events
-    public const GrpcStreamErrorDataType = new HashDataType("GrpcStreamError", {
+    public const GrpcStreamErrorDataType = (new HashDataType("GrpcStreamError")).addQoreFields({
         "err": {
             "type": AbstractDataProviderType::get(StringType),
             "desc": "The error code or gRPC status code",
