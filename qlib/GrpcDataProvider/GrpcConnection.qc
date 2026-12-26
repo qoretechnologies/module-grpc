@@ -42,6 +42,11 @@ public class GrpcConnection inherits ConnectionProvider::AbstractConnectionWithI
     }
 
     public {
+        #! The TLS client options of the connection, with the names and the meaning of the HTTP connection schemes
+        const TlsOptions = ("ssl_ca_cert_data", "ssl_ca_file", "ssl_ca_path", "ssl_cert_data", "ssl_cert_path",
+            "ssl_key_data", "ssl_key_password", "ssl_key_path", "ssl_pinned_cert", "ssl_trust_store",
+            "ssl_verify_cert");
+
         #! Connection scheme info
         const ConnectionScheme = ConnectionProvider::connection_scheme_presentation("GrpcDataProvider",
             "GrpcConnection", "en", <ConnectionSchemeInfo>{
@@ -112,7 +117,7 @@ public class GrpcConnection inherits ConnectionProvider::AbstractConnectionWithI
                     "desc": "The default timeout for gRPC calls in milliseconds",
                     "default_value": 30000,
                 },
-            },
+            } + HttpConnection::ConnectionScheme.options{TlsOptions},
         });
     }
 
@@ -173,6 +178,10 @@ public class GrpcConnection inherits ConnectionProvider::AbstractConnectionWithI
             opts.timeout_ms = self.opts.timeout_ms;
         }
         opts += getChannelOptions();
+        *hash<auto> tls_options = self.opts{TlsOptions};
+        if (tls_options) {
+            opts.tls_options = tls_options;
+        }
         return new GrpcDataProvider(opts);
     }
 
@@ -193,7 +202,8 @@ public class GrpcConnection inherits ConnectionProvider::AbstractConnectionWithI
         @return a GrpcChannel object for this connection
     */
     private GrpcChannel getImpl(bool connect = True, *hash<auto> rtopts) {
-        return new GrpcChannel(getHttpUrl(), getChannelOptions());
+        return new GrpcChannel(getHttpUrl(), getChannelOptions(),
+            HttpConnection::getAsyncTlsManagerOptions(self.opts{TlsOptions}));
     }
 
     #! Pings the server: makes an HTTP/2 connection to it

@@ -199,9 +199,9 @@ string sub ping(AbstractConnection conn, string url) {
         assertNeq(host_name, other_name);
         assertEq(host_name, getProgram("nofs", mode).callFunction("get_display_name", getFlightConnection()),
             "host's URL nofs " + mode);
-        # the clients of an Arrow Flight connection use only the network: code restricted from the file system can
-        # reach any host itself and is not confined to the host's target
-        assertEq(other_name, getProgram("nofs", mode).callFunction("get_display_name", getFlightConnection(),
+        # the TLS options of the connection can name files, so code restricted from the file system uses the connection
+        # only with the host's target, as with an HTTP connection
+        assertEq("PERMISSION-DENIED", getProgram("nofs", mode).callFunction("get_display_name", getFlightConnection(),
             OtherFlightUrl), "other URL nofs " + mode);
         assertEq("PERMISSION-DENIED", getProgram("nonet", mode).callFunction("get_display_name",
             getFlightConnection(), OtherFlightUrl), "other URL nonet " + mode);
@@ -216,9 +216,9 @@ string sub ping(AbstractConnection conn, string url) {
         }
         assertEq("PERMISSION-DENIED", getProgram("nonet", mode).callFunction("ping", getFlightConnection(),
             OtherFlightUrl), "flight nonet " + mode);
-        # code restricted from the file system pings the host that it set: it is not confined for a connection whose
-        # clients use only the network
-        assertEq("HTTPCLIENT-CONNECT-ERROR", getProgram("nofs", mode).callFunction("ping", getFlightConnection(),
+        # the TLS options of the connection can name files: code restricted from the file system cannot ping another
+        # host with it
+        assertEq("PERMISSION-DENIED", getProgram("nofs", mode).callFunction("ping", getFlightConnection(),
             OtherFlightUrl), "flight nofs " + mode);
     }
 

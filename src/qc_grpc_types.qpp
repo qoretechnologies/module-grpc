@@ -184,10 +184,8 @@ hashdecl Qore::Grpc::GrpcSslOptions {
         certificates of the system, which is what a public endpoint needs.  @ref Qore::SSL_VERIFY_NONE accepts all
         certificates and cannot be used with \c root_certs.
 
-        When neither this option nor \c root_certs is set, a channel accepts all certificates, including self-signed
-        ones, if its target starts with \c "https:" in lower case; this is convenient for a local test server but must
-        not be used against a production service.  Other targets with TLS follow the TLS verification mode of the
-        process then (see @ref Qore::set_global_tls_verify_mode()).
+        When neither this option nor \c root_certs is set, a channel follows the TLS verification mode of the process,
+        which verifies the server by default (see @ref Qore::set_global_tls_verify_mode()).
 
         @see @ref Qore::SSL_VERIFY_NONE, @ref Qore::SSL_VERIFY_PEER
 

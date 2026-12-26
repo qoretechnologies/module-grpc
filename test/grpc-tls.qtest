@@ -454,9 +454,9 @@ public class GrpcTlsTest inherits QUnit::Test {
         assertEq("hello x", call(url, <GrpcSslOptions>{"root_certs": other.ca + server_ca.ca}), "two CA certificates");
         assertEq("hello x", call(url, <GrpcSslOptions>{"root_certs": server_ca.ca, "verify_mode": SSL_VERIFY_PEER}));
         assertEq("hello x", call(replace(url, "https", "HTTPS"), <GrpcSslOptions>{"root_certs": server_ca.ca}));
-        assertEq("hello x", call(url), "no verification by default");
+        assertEq(Refused, call(url, NOTHING, NotVerified), "verification by default");
         assertEq("hello x", call(url, <GrpcSslOptions>{"verify_mode": SSL_VERIFY_NONE}));
-        assertEq(6, calls.getCount());
+        assertEq(5, calls.getCount());
         assertEq(Refused, call(url, <GrpcSslOptions>{"root_certs": other.ca}, NotVerified), "another CA");
         assertEq(Refused, call(url, <GrpcSslOptions>{"verify_mode": SSL_VERIFY_PEER}, NotVerified),
             "the CAs of the system");
@@ -464,7 +464,7 @@ public class GrpcTlsTest inherits QUnit::Test {
             "verify_mode": SSL_VERIFY_FAIL_IF_NO_PEER_CERT}));
         assertEq(Refused, call(url, <GrpcSslOptions>{"root_certs": other.ca,
             "verify_mode": SSL_VERIFY_FAIL_IF_NO_PEER_CERT}, NotVerified));
-        assertEq(7, calls.getCount());
+        assertEq(6, calls.getCount());
 
         # a target without a scheme is reached with TLS
         string target = sprintf("127.0.0.1:%d", port);
@@ -473,15 +473,20 @@ public class GrpcTlsTest inherits QUnit::Test {
             "no scheme, another CA");
         assertEq("hello x", call(target, <GrpcSslOptions>{"verify_mode": SSL_VERIFY_NONE}),
             "no scheme, no verification");
-        assertEq(9, calls.getCount());
-        # without options, only a target with "https:" in lower case accepts every certificate
+        assertEq(8, calls.getCount());
+        # without options, the verification mode of the process applies to every target with TLS
         TlsVerifyMode mode = get_global_tls_verify_mode();
         set_global_tls_verify_mode(TlsVerifyMode::Strict);
         on_exit set_global_tls_verify_mode(mode);
         assertEq(Refused, call(target, NOTHING, NotVerified), "no scheme, no options");
         assertEq(Refused, call(replace(url, "https", "HTTPS"), NOTHING, NotVerified), "HTTPS, no options");
-        assertEq("hello x", call(url), "https, no options");
-        assertEq(10, calls.getCount());
+        assertEq(Refused, call(url, NOTHING, NotVerified), "https, no options");
+        assertEq(8, calls.getCount());
+        set_global_tls_verify_mode(TlsVerifyMode::Tolerant);
+        assertEq("hello x", call(target), "no scheme, no options, tolerant");
+        assertEq("hello x", call(replace(url, "https", "HTTPS")), "HTTPS, no options, tolerant");
+        assertEq("hello x", call(url), "https, no options, tolerant");
+        assertEq(11, calls.getCount());
 
         assertTrue(GrpcChannel::hasTls("https://a"));
         assertTrue(GrpcChannel::hasTls("HTTPS://a"));

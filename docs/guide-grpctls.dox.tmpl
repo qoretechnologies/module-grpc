@@ -22,13 +22,20 @@ server.start();
     @section grpctlsclient Client TLS
 
     @code{.py}
-# Connect via HTTPS (accepts all certs by default)
-GrpcChannel channel("https://localhost:50051");
+# Connect via HTTPS: the server's certificate and host name are verified against the CA certificates of the system
+GrpcChannel channel("https://grpc.example.com:50051");
 
-# Or with strict certificate verification
+# Or against the given CA certificates only
 GrpcChannel channel("https://localhost:50051", <GrpcChannelOptions>{
     "ssl": <GrpcSslOptions>{
         "root_certs": ReadOnlyFile::readTextFile("ca.crt"),
+    },
+});
+
+# Accept any certificate: for a local test server only
+GrpcChannel channel("https://localhost:50051", <GrpcChannelOptions>{
+    "ssl": <GrpcSslOptions>{
+        "verify_mode": SSL_VERIFY_NONE,
     },
 });
     @endcode
@@ -84,4 +91,17 @@ GrpcChannel channel("https://localhost:" + port, <GrpcChannelOptions>{
     A key of a type that %Qore cannot sign certificates with (ex: Ed448, or RSA-PSS for another hash than SHA-256) is
     refused for a certificate with an EC, RSA or Ed25519 key; with a certificate of another type, a wrong key is not
     found then, and every TLS handshake fails.
+
+    @section grpctlsconnection TLS Options of Connections
+
+    The \c grpcs:// and \c flights:// connections take the TLS client options of the HTTP connection schemes:
+    - \c ssl_verify_cert: if \c True, the server is always verified; if \c False, it is not verified; if not set, the
+      process-wide TLS verification mode applies, which verifies the server by default
+    - \c ssl_ca_file, \c ssl_ca_path, \c ssl_ca_cert_data, \c ssl_trust_store: the CA certificates that the server is
+      verified against
+    - \c ssl_pinned_cert: the only certificate that is accepted from the server
+    - \c ssl_cert_path, \c ssl_cert_data, \c ssl_key_path, \c ssl_key_data, \c ssl_key_password: the client
+      certificate and its private key
+
+    The data providers take them in the \c tls_options option.
 */

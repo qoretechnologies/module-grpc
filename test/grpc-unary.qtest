@@ -66,7 +66,9 @@ public class GrpcUnaryTest inherits QUnit::Test {
         on_exit server.shutdown();
 
         # Client call
-        GrpcChannel channel(sprintf("https://localhost:%d", port));
+        GrpcChannel channel(sprintf("https://localhost:%d", port), <GrpcChannelOptions>{
+            "ssl": <GrpcSslOptions>{"root_certs": CertPem},
+        });
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
@@ -92,7 +94,9 @@ public class GrpcUnaryTest inherits QUnit::Test {
 
         on_exit server.shutdown();
 
-        GrpcChannel channel(sprintf("https://localhost:%d", port));
+        GrpcChannel channel(sprintf("https://localhost:%d", port), <GrpcChannelOptions>{
+            "ssl": <GrpcSslOptions>{"root_certs": CertPem},
+        });
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
@@ -120,7 +124,9 @@ public class GrpcUnaryTest inherits QUnit::Test {
 
         on_exit server.shutdown();
 
-        GrpcChannel channel(sprintf("https://localhost:%d", port));
+        GrpcChannel channel(sprintf("https://localhost:%d", port), <GrpcChannelOptions>{
+            "ssl": <GrpcSslOptions>{"root_certs": CertPem},
+        });
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
@@ -145,7 +151,9 @@ public class GrpcUnaryTest inherits QUnit::Test {
 
         on_exit server.shutdown();
 
-        GrpcChannel channel(sprintf("https://localhost:%d", port));
+        GrpcChannel channel(sprintf("https://localhost:%d", port), <GrpcChannelOptions>{
+            "ssl": <GrpcSslOptions>{"root_certs": CertPem},
+        });
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
@@ -238,7 +246,9 @@ public class GrpcUnaryTest inherits QUnit::Test {
 
         on_exit server.shutdown();
 
-        GrpcChannel channel(sprintf("https://localhost:%d", port));
+        GrpcChannel channel(sprintf("https://localhost:%d", port), <GrpcChannelOptions>{
+            "ssl": <GrpcSslOptions>{"root_certs": CertPem},
+        });
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
@@ -268,7 +278,9 @@ public class GrpcUnaryTest inherits QUnit::Test {
 
         on_exit server.shutdown();
 
-        GrpcChannel channel(sprintf("https://localhost:%d", port));
+        GrpcChannel channel(sprintf("https://localhost:%d", port), <GrpcChannelOptions>{
+            "ssl": <GrpcSslOptions>{"root_certs": CertPem},
+        });
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
@@ -306,7 +318,7 @@ public class GrpcUnaryTest inherits QUnit::Test {
         assertThrows("GRPC-ERROR", \strict_client.call(), ("UnaryCall", {"name": "tls"}),
             "a self-signed certificate is rejected when verification is required");
 
-        # SSL_VERIFY_NONE is the explicit form of the permissive default
+        # SSL_VERIFY_NONE accepts any certificate
         GrpcChannel none(url, <GrpcChannelOptions>{
             "ssl": <GrpcSslOptions>{"verify_mode": SSL_VERIFY_NONE},
         });
@@ -314,10 +326,19 @@ public class GrpcUnaryTest inherits QUnit::Test {
         GrpcClient none_client(none, schema, "TestService");
         assertEq(GRPC_STATUS_OK, none_client.call("UnaryCall", {"name": "tls"}).status_code);
 
-        # and with no verification configuration at all, the permissive behavior is unchanged
+        # the server's own certificate is trusted when it is given as a root certificate
+        GrpcChannel root(url, <GrpcChannelOptions>{
+            "ssl": <GrpcSslOptions>{"root_certs": CertPem},
+        });
+        on_exit root.shutdown();
+        GrpcClient root_client(root, schema, "TestService");
+        assertEq(GRPC_STATUS_OK, root_client.call("UnaryCall", {"name": "tls"}).status_code);
+
+        # and with no verification configuration at all, the server is verified
         GrpcChannel dflt(url);
         on_exit dflt.shutdown();
         GrpcClient dflt_client(dflt, schema, "TestService");
-        assertEq(GRPC_STATUS_OK, dflt_client.call("UnaryCall", {"name": "tls"}).status_code);
+        assertThrows("GRPC-ERROR", \dflt_client.call(), ("UnaryCall", {"name": "tls"}),
+            "a self-signed certificate is rejected by default");
     }
 }

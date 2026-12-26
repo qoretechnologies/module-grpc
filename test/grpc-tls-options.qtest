@@ -1,0 +1,329 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# verification of the server's certificate and the TLS client options of channels, connections and data providers
+
+%modern
+
+%requires grpc
+%requires protobuf
+%requires QUnit
+%requires HttpServer
+%requires Util
+%requires ../qlib/GrpcUtil
+%requires ../qlib/GrpcDataProvider
+%requires ../qlib/ArrowFlightDataProvider
+
+%exec-class GrpcTlsOptionsTest
+
+#! counts the requests; the answer is no gRPC message
+class CountingHandler inherits HttpServer::AbstractHttpRequestHandler {
+    public {
+        Counter requests();
+    }
+
+    hash<HttpResponseInfo> handleRequest(HttpListenerInterface listener, Socket s, hash<auto> cx, hash<auto> hdr,
+            *data body) {
+        requests.inc();
+        return <HttpResponseInfo>{"code": 404, "body": "none", "hdr": {"Content-Type": "text/plain"}};
+    }
+}
+
+class GrpcTlsOptionsTest inherits QUnit::Test {
+    private {
+        const Certs = get_script_dir() + "/certs/tls/";
+
+        HttpServer server;
+        CountingHandler handler;
+        #! certificate name -> host and port
+        hash<string, string> hosts;
+        string ca = ReadOnlyFile::readTextFile(Certs + "ca.pem");
+        string other_ca = ReadOnlyFile::readTextFile(Certs + "other-ca.pem");
+        string proto = ReadOnlyFile::readTextFile(get_script_dir() + "/test.proto");
+        ProtobufSchema schema(proto);
+
+        #! client name -> code that makes one request with a client that has the given TLS options
+        hash<string, code<nothing(string, hash<auto>)>> clients = {
+            "grpcs channel": \grpcChannel(),
+            "grpcs data provider": \grpcProvider(),
+            "flights channel": \flightChannel(),
+            "flights data provider": \flightProvider(),
+        };
+    }
+
+    constructor() : QUnit::Test("gRPC TLS options", "1.0", \ARGV) {
+        foreach string name in (keys clients) {
+            addTestCase(name + ": server certificate", \serverCertificate(), name);
+            addTestCase(name + ": pinned certificate", \pinnedCertificate(), name);
+            addTestCase(name + ": client certificate", \clientCertificate(), name);
+        }
+        addTestCase("ping", \ping());
+        addTestCase("GrpcSslOptions", \channelOptions());
+        addTestCase("manager options of a channel", \managerOptions());
+        addTestCase("invalid options", \invalidOptions());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        handler = new CountingHandler();
+        server = new HttpServer();
+        server.setDefaultHandler("count", handler);
+        foreach string name in ("good", "self-signed", "wrong-name", "expired") {
+            hosts{name} = listen(name);
+        }
+        hosts.mtls = listen("good", {
+            "get_remote_certs": True,
+            "ssl_verify_flags": SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+        });
+    }
+
+    globalTearDown() {
+        delete server;
+    }
+
+    private static string pem(string name) {
+        return ReadOnlyFile::readTextFile(Certs + name);
+    }
+
+    private string listen(string cert, hash<auto> opts = {}) {
+        hash<HttpListenerOptionInfo> info = <HttpListenerOptionInfo>{
+            "node": "127.0.0.1",
+            "service": 0,
+            "cert": new SSLCertificate(GrpcTlsOptionsTest::pem(cert + ".pem")),
+            "key": new SSLPrivateKey(GrpcTlsOptionsTest::pem(cert + ".key")),
+        };
+        info += opts;
+        return sprintf("127.0.0.1:%d", server.addListener(info).port);
+    }
+
+    private GrpcConnection grpcConnection(string host, hash<auto> opts) {
+        return new GrpcConnection("g", "g", "grpcs://" + host, {}, opts + {"proto_content": proto});
+    }
+
+    private ArrowFlightConnection flightConnection(string host, hash<auto> opts) {
+        return new ArrowFlightConnection("f", "f", "flights://" + host, {}, opts);
+    }
+
+    private nothing grpcChannel(string host, hash<auto> opts) {
+        call(grpcConnection(host, opts).get());
+    }
+
+    private nothing flightChannel(string host, hash<auto> opts) {
+        call(flightConnection(host, opts).get());
+    }
+
+    private nothing grpcProvider(string host, hash<auto> opts) {
+        grpcConnection(host, opts).getDataProvider().getChildProviderEx("TestService").getChildProviderEx("UnaryCall")
+            .doRequest({"name": "x", "id": 1});
+    }
+
+    private nothing flightProvider(string host, hash<auto> opts) {
+        flightConnection(host, opts).getDataProvider().getChildProviderNames();
+    }
+
+    #! makes one call and shuts the channel down
+    private nothing call(GrpcChannel channel) {
+        on_exit channel.shutdown();
+        GrpcClient client(channel, schema, "TestService");
+        client.call("UnaryCall", {"name": "x", "id": 1}, <GrpcCallOptions>{"timeout_ms": 20000});
+    }
+
+    #! the request reaches the server; its answer is no gRPC message, so the call itself can fail
+    private accepted(string label, code<nothing()> request) {
+        int count = handler.requests.getCount();
+        string error = "no error";
+        try {
+            request();
+        } catch (hash<ExceptionInfo> ex) {
+            error = ex.err + ": " + ex.desc;
+        }
+        assertEq(count + 1, handler.requests.getCount(), label + ": " + error);
+    }
+
+    private refused(string label, code<nothing()> request) {
+        int count = handler.requests.getCount();
+        string error = "no error";
+        try {
+            request();
+        } catch (hash<ExceptionInfo> ex) {
+            error = ex.err + ": " + ex.desc;
+        }
+        assertRegex("SSL|TLS|certificate", error, label);
+        assertEq(count, handler.requests.getCount(), label + ": nothing sent");
+    }
+
+    private accepted(string label, string client, string cert, hash<auto> opts) {
+        accepted(label, nothing sub () { clients{client}(hosts{cert}, opts); });
+    }
+
+    private refused(string label, string client, string cert, hash<auto> opts) {
+        refused(label, nothing sub () { clients{client}(hosts{cert}, opts); });
+    }
+
+    #! runs the code with each process-wide TLS verification mode
+    private eachMode(code<nothing(TlsVerifyMode)> c) {
+        TlsVerifyMode mode = get_global_tls_verify_mode();
+        on_exit set_global_tls_verify_mode(mode);
+        foreach TlsVerifyMode m in (TlsVerifyMode::Strict, TlsVerifyMode::Tolerant) {
+            set_global_tls_verify_mode(m);
+            c(m);
+        }
+    }
+
+    serverCertificate(string client) {
+        eachMode(nothing sub (TlsVerifyMode mode) {
+            string m = sprintf(" (%y)", mode);
+            foreach string cert in ("good", "self-signed", "wrong-name", "expired") {
+                # without an option, the process-wide mode decides; the test CA is not known to the system
+                if (mode == TlsVerifyMode::Strict) {
+                    refused(cert + ": no option" + m, client, cert, {});
+                } else {
+                    accepted(cert + ": no option" + m, client, cert, {});
+                }
+                refused(cert + ": ssl_verify_cert" + m, client, cert, {"ssl_verify_cert": True});
+                accepted(cert + ": no ssl_verify_cert" + m, client, cert, {"ssl_verify_cert": False});
+            }
+            foreach hash<auto> opts in (
+                {"ssl_ca_file": Certs + "ca.pem", "ssl_verify_cert": True},
+                {"ssl_ca_cert_data": ca},
+                {"ssl_ca_cert_data": ca, "ssl_verify_cert": True},
+                {"ssl_ca_path": Certs + "ca-dir", "ssl_verify_cert": True},
+                {"ssl_trust_store": SSLTrustStore::fromFile(Certs + "ca.pem")},
+            ) {
+                string label = (keys opts).join("+") + m;
+                accepted("good: " + label, client, "good", opts);
+                foreach string cert in ("self-signed", "wrong-name", "expired") {
+                    refused(cert + ": " + label, client, cert, opts);
+                }
+            }
+            refused("another CA" + m, client, "good", {"ssl_ca_cert_data": other_ca});
+        });
+    }
+
+    pinnedCertificate(string client) {
+        eachMode(nothing sub (TlsVerifyMode mode) {
+            string m = sprintf(" (%y)", mode);
+            hash<auto> pin = {"ssl_pinned_cert": GrpcTlsOptionsTest::pem("self-signed.pem")};
+            accepted("the pinned certificate" + m, client, "self-signed", pin);
+            refused("another certificate" + m, client, "good", pin);
+            refused("another certificate, CA given" + m, client, "good", pin + {"ssl_ca_cert_data": ca});
+        });
+    }
+
+    clientCertificate(string client) {
+        hash<auto> trust = {"ssl_ca_cert_data": ca};
+        accepted("data", client, "mtls", trust + {
+            "ssl_cert_data": GrpcTlsOptionsTest::pem("good.pem"),
+            "ssl_key_data": GrpcTlsOptionsTest::pem("good.key"),
+        });
+        accepted("files", client, "mtls", trust + {
+            "ssl_cert_path": Certs + "good.pem",
+            "ssl_key_path": Certs + "good.key",
+        });
+        accepted("files, key with a password", client, "mtls", trust + {
+            "ssl_cert_path": Certs + "good.pem",
+            "ssl_key_path": Certs + "good-password.key",
+            "ssl_key_password": "test",
+        });
+        # the server ends the connection; the error depends on when the client sees that
+        int count = handler.requests.getCount();
+        try {
+            clients{client}(hosts.mtls, trust);
+        } catch (hash<ExceptionInfo> ex) {
+            assertTrue(ex.err.val(), "an error without a client certificate");
+        }
+        assertEq(count, handler.requests.getCount(), "no request without a client certificate");
+    }
+
+    ping() {
+        foreach AbstractConnection conn in (
+            grpcConnection(hosts.good, {}), flightConnection(hosts.good, {}),
+            grpcConnection(hosts."self-signed", {"ssl_ca_cert_data": ca}),
+            flightConnection(hosts.good, {"ssl_ca_cert_data": other_ca}),
+        ) {
+            hash<PingInfo> info = conn.ping();
+            assertFalse(info.ok, conn.url);
+            assertRegex("SSL|TLS|certificate", info.info);
+        }
+        foreach AbstractConnection conn in (
+            grpcConnection(hosts.good, {"ssl_ca_cert_data": ca}), flightConnection(hosts.good, {"ssl_ca_cert_data": ca}),
+            grpcConnection(hosts.good, {"ssl_verify_cert": False}),
+        ) {
+            hash<PingInfo> info = conn.ping();
+            assertTrue(info.ok, conn.url + ": " + info.info);
+        }
+    }
+
+    channelOptions() {
+        code<nothing(string, hash<GrpcSslOptions>)> request = nothing sub (string cert, hash<GrpcSslOptions> ssl) {
+            call(new GrpcChannel("https://" + hosts{cert}, <GrpcChannelOptions>{"ssl": ssl}));
+        };
+        eachMode(nothing sub (TlsVerifyMode mode) {
+            string m = sprintf(" (%y)", mode);
+            accepted("root_certs" + m, nothing sub () { request("good", <GrpcSslOptions>{"root_certs": ca}); });
+            foreach string cert in ("self-signed", "wrong-name", "expired") {
+                refused("root_certs, " + cert + m,
+                    nothing sub () { request(cert, <GrpcSslOptions>{"root_certs": ca}); });
+            }
+            refused("other root_certs" + m,
+                nothing sub () { request("good", <GrpcSslOptions>{"root_certs": other_ca}); });
+            refused("SSL_VERIFY_PEER" + m,
+                nothing sub () { request("good", <GrpcSslOptions>{"verify_mode": SSL_VERIFY_PEER}); });
+            accepted("SSL_VERIFY_PEER with root_certs" + m, nothing sub () {
+                request("good", <GrpcSslOptions>{"verify_mode": SSL_VERIFY_PEER, "root_certs": ca});
+            });
+            accepted("SSL_VERIFY_NONE" + m,
+                nothing sub () { request("expired", <GrpcSslOptions>{"verify_mode": SSL_VERIFY_NONE}); });
+        });
+        accepted("client certificate", nothing sub () {
+            request("mtls", <GrpcSslOptions>{
+                "root_certs": ca,
+                "client_cert": GrpcTlsOptionsTest::pem("good.pem"),
+                "client_key": GrpcTlsOptionsTest::pem("good.key"),
+            });
+        });
+        # a target is a URL, and the scheme of a URL has no case
+        refused("HTTPS", nothing sub () { call(new GrpcChannel("HTTPS://" + hosts.good)); });
+    }
+
+    managerOptions() {
+        # an option of the manager takes precedence, and other keys are ignored
+        accepted("pin", nothing sub () {
+            call(new GrpcChannel("https://" + hosts."self-signed", <GrpcChannelOptions>{
+                "ssl": <GrpcSslOptions>{"root_certs": ca},
+            }, {"ssl_pinned_cert": new SSLCertificate(GrpcTlsOptionsTest::pem("self-signed.pem")), "protocol": "x"}));
+        });
+        accepted("accept_all_certs", nothing sub () {
+            call(new GrpcChannel("https://" + hosts.expired, NOTHING, {"accept_all_certs": True}));
+        });
+        refused("verification", nothing sub () {
+            call(new GrpcChannel("https://" + hosts.good, NOTHING, {"ssl_verify_mode": SSL_VERIFY_PEER}));
+        });
+        # also over a mode of the channel's options that turns the verification off
+        hash<GrpcChannelOptions> no_verify = <GrpcChannelOptions>{
+            "ssl": <GrpcSslOptions>{"verify_mode": SSL_VERIFY_NONE},
+        };
+        refused("verification instead of SSL_VERIFY_NONE", nothing sub () {
+            call(new GrpcChannel("https://" + hosts.good, no_verify, {"ssl_verify_mode": SSL_VERIFY_PEER}));
+        });
+        accepted("SSL_VERIFY_NONE without a mode of the manager", nothing sub () {
+            call(new GrpcChannel("https://" + hosts.good, no_verify, {"protocol": "x"}));
+        });
+    }
+
+    invalidOptions() {
+        assertThrows("CONNECTION-OPTION-ERROR", "ssl_ca_cert_data",
+            sub () { grpcConnection(hosts.good, {"ssl_ca_cert_data": "SECRET"}).get(); });
+        assertThrows("GRPC-SSL-OPTION-ERROR", "root_certs", sub () {
+            new GrpcChannel("https://" + hosts.good, <GrpcChannelOptions>{"ssl": <GrpcSslOptions>{"root_certs": "SECRET"}});
+        });
+        assertThrows("HTTPCLIENT-OPTION-ERROR", "ssl_verify_cert", sub () {
+            new ArrowFlightDataProvider({"url": "https://" + hosts.good, "tls_options": {"ssl_verify_cert": "maybe"}});
+        });
+        # a plain connection ignores the options, as those of the HTTP schemes
+        GrpcChannel channel("http://127.0.0.1:1", NOTHING, {"ssl_verify_mode": SSL_VERIFY_PEER});
+        assertEq("http://127.0.0.1:1", channel.target());
+    }
+}

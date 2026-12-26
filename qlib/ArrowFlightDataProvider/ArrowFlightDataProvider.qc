@@ -83,6 +83,19 @@ public class ArrowFlightDataProvider inherits AbstractDataProvider {
                     "streaming call is received one message at a time and is limited by `max_message_size` instead.  "
                     "Ignored when `grpcchannel` is set.",
             },
+            "tls_options": <DataProviderOptionInfo>{
+                "display_name": "TLS options",
+                "short_desc": "The TLS client options of the channel that the data provider creates",
+                "type": AbstractDataProviderTypeMap."*hash",
+                "desc": "The TLS client options of the channel that the data provider creates for an `https` URL: "
+                    "`ssl_verify_cert`, `ssl_ca_file`, `ssl_ca_path`, `ssl_ca_cert_data`, `ssl_trust_store`, "
+                    "`ssl_pinned_cert`, `ssl_cert_path`, `ssl_cert_data`, `ssl_key_path`, `ssl_key_data` and "
+                    "`ssl_key_password`; other keys are ignored, and an option with a value of the wrong type raises "
+                    "`HTTPCLIENT-OPTION-ERROR`, which names the option but not its value.  Without a verification "
+                    "setting, the server's TLS certificate and host name are verified as the process-wide TLS "
+                    "verification mode says, which verifies them by default.  Ignored when `grpcchannel` is set.",
+                "sensitive": True,
+            },
             "timeout_ms": <DataProviderOptionInfo>{
                 "display_name": "Timeout",
                 "short_desc": "Default call timeout in milliseconds",
@@ -136,7 +149,8 @@ public class ArrowFlightDataProvider inherits AbstractDataProvider {
         if (copts.grpcchannel) {
             channel = copts.grpcchannel;
         } else if (copts.url) {
-            channel = new GrpcChannel(copts.url, getChannelOptions(copts));
+            channel = new GrpcChannel(copts.url, getChannelOptions(copts),
+                HttpConnection::getAsyncTlsManagerOptions(copts.tls_options{ArrowFlightConnection::TlsOptions}));
         } else {
             throw "CONSTRUCTOR-ERROR", "'url' or 'grpcchannel' must be provided";
         }

@@ -25,6 +25,14 @@
       \c require_client_auth, and a channel applies \c root_certs, \c client_cert and \c client_key; before, these
       options had no such effect.  An option that cannot be applied raises \c GRPC-SSL-OPTION-ERROR; see
       @ref grpctlsoptions (<a href="https://github.com/qoretechnologies/qore/issues/10179">qore#10179</a>)
+    - <b>verification of the server</b>: a channel to an \c https target verifies the certificate and the host name
+      of the server by default, as the TLS verification mode of the process says; before, any certificate was
+      accepted without a verification setting.  \c grpcs:// and \c flights:// connections and their data providers
+      take the TLS client options of the HTTP connection schemes (see @ref grpctlsconnection).
+      <b>Upgrade note:</b> for a server with a certificate that the system does not trust, give its CA certificate,
+      or turn the verification off explicitly.  Code that is restricted from the file system and was lent a
+      \c flights:// connection can use it only with the URL and the options of its creator, as with the other
+      connections that have options for files
 
     @section grpc_v1_0 grpc Module Version 1.0
     - initial release

@@ -1373,8 +1373,10 @@ public class GrpcTest inherits QUnit::Test {
         server.start();
         on_exit server.shutdown();
 
-        # Connect with HTTPS (accept all certs since self-signed)
-        GrpcChannel channel("https://localhost:" + string(port));
+        # Connect with HTTPS; the server's certificate is self-signed
+        GrpcChannel channel("https://localhost:" + string(port), <GrpcChannelOptions>{
+            "ssl": <GrpcSslOptions>{"root_certs": server_cert},
+        });
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
 
