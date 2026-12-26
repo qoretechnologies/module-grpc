@@ -153,8 +153,12 @@ int port = server.addSecurePort("localhost:0", <GrpcSslOptions>{
 });
 server.start();
 
-# Client connects via HTTPS
-GrpcChannel channel("https://localhost:" + port);
+# Client connects via HTTPS; the server's certificate must be issued by the given CA
+GrpcChannel channel("https://localhost:" + port, <GrpcChannelOptions>{
+    "ssl": <GrpcSslOptions>{
+        "root_certs": ReadOnlyFile::readTextFile("ca.crt"),
+    },
+});
     @endcode
 
     Clients can be required to present a certificate; see @ref grpctlsmutual.

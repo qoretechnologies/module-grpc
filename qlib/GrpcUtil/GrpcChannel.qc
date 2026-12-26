@@ -30,7 +30,7 @@ public namespace Grpc {
 
     @par Example:
     @code{.py}
-GrpcChannel channel("https://localhost:50051");
+GrpcChannel channel("https://grpc.example.com:50051");
 GrpcClient client(channel, schema, "MyService");
     @endcode
 */
@@ -47,6 +47,9 @@ public class GrpcChannel {
         #! All verification modes together: SSL_VERIFY_PEER, SSL_VERIFY_FAIL_IF_NO_PEER_CERT, SSL_VERIFY_CLIENT_ONCE and
         #! the flag of OpenSSL for certificates that are asked for after the handshake
         const VerifyModeMax = 0xf;
+
+        #! The TLS options of a connection manager that give CA certificates
+        const CaManagerOptions = ("ssl_ca_file", "ssl_ca_path", "ssl_trust_store");
 
         #! Target URL (e.g., "https://localhost:50051")
         string m_target;
@@ -69,11 +72,12 @@ public class GrpcChannel {
         @ref HttpClientIo::HttpClientConnectionManagerOptions "HttpClientConnectionManagerOptions" (see
         @ref Grpc::GrpcChannel::TlsManagerOptions "TlsManagerOptions"), for example the result of
         \c ConnectionProvider::HttpConnection::getAsyncTlsManagerOptions(); other keys are ignored; an option given
-        here takes precedence over the same setting in \c opts.ssl
+        here takes precedence over the same setting in \c opts.ssl, but CA certificates given in one of them cannot be
+        used with a setting of the other one that does not verify the server
 
         @throw GRPC-SSL-OPTION-ERROR a TLS option cannot be applied: it applies only to a server (\c server_cert,
         \c server_key, \c require_client_auth), the target has no TLS, \c client_cert is given without \c client_key
-        or the reverse, or they do not belong together, \c root_certs is given with a \c verify_mode that does not
+        or the reverse, or they do not belong together, CA certificates are given with a setting that does not
         verify the server, or the first certificate of a text or a key is not valid
 
         @note For a target with TLS and no TLS verification configuration, the certificate and the host name of the
@@ -102,6 +106,7 @@ public class GrpcChannel {
 
         if (GrpcChannel::hasTls(target)) {
             hash<auto> tls_opts = getTlsOptions(opts.ssl);
+            GrpcChannel::checkManagerOptions(opts.ssl, tls_mgr_opts);
             if (exists tls_mgr_opts.ssl_verify_mode) {
                 # it replaces SSL_VERIFY_NONE as well, which is applied with another option of the manager
                 remove tls_opts.accept_all_certs;
@@ -140,6 +145,22 @@ public class GrpcChannel {
     private static checkUnusedOptions(*hash<GrpcSslOptions> ssl, *list<string> names, string reason) {
         if (*string opt = (select names, ssl{$1}.val())[0]) {
             throw "GRPC-SSL-OPTION-ERROR", sprintf("the %y option %s", opt, reason);
+        }
+    }
+
+    #! Refuses CA certificates in the options of the channel or of the manager if the other ones turn the verification
+    #! of the server off
+    private static checkManagerOptions(*hash<GrpcSslOptions> ssl, *hash<auto> tls_mgr_opts) {
+        *int mode = tls_mgr_opts.ssl_verify_mode;
+        if (exists ssl.root_certs && (tls_mgr_opts.accept_all_certs || (exists mode && !mode))) {
+            throw "GRPC-SSL-OPTION-ERROR", "the \"root_certs\" option cannot be used with connection manager options "
+                "that do not verify the server";
+        }
+        if (exists ssl.verify_mode && !ssl.verify_mode && !exists mode && !tls_mgr_opts.accept_all_certs) {
+            if (*string opt = (select CaManagerOptions, exists tls_mgr_opts{$1})[0]) {
+                throw "GRPC-SSL-OPTION-ERROR", sprintf("the connection manager option %y cannot be used with a "
+                    "\"verify_mode\" that does not verify the server", opt);
+            }
         }
     }
 

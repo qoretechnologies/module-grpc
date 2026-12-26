@@ -311,6 +311,39 @@ class GrpcTlsOptionsTest inherits QUnit::Test {
         accepted("SSL_VERIFY_NONE without a mode of the manager", nothing sub () {
             call(new GrpcChannel("https://" + hosts.good, no_verify, {"protocol": "x"}));
         });
+
+        # CA certificates are never ignored silently
+        hash<auto> cas = {
+            "ssl_ca_file": Certs + "ca.pem",
+            "ssl_ca_path": Certs,
+            "ssl_trust_store": SSLTrustStore::fromFile(Certs + "ca.pem"),
+        };
+        foreach hash<auto> i in (cas.pairIterator()) {
+            hash<auto> mgr_ca = {i.key: i.value};
+            assertThrows("GRPC-SSL-OPTION-ERROR", i.key, sub () {
+                new GrpcChannel("https://" + hosts.good, no_verify, mgr_ca);
+            });
+            # a setting of the manager itself decides
+            if (i.key != "ssl_ca_path") {
+                accepted("SSL_VERIFY_NONE, " + i.key + " and a mode of the manager", nothing sub () {
+                    call(new GrpcChannel("https://" + hosts.good, no_verify,
+                        mgr_ca + {"ssl_verify_mode": SSL_VERIFY_PEER}));
+                });
+            }
+            accepted("SSL_VERIFY_NONE, " + i.key + " and accept_all_certs", nothing sub () {
+                call(new GrpcChannel("https://" + hosts.expired, no_verify, mgr_ca + {"accept_all_certs": True}));
+            });
+        }
+        hash<GrpcChannelOptions> with_ca = <GrpcChannelOptions>{"ssl": <GrpcSslOptions>{"root_certs": ca}};
+        foreach hash<auto> off in ({"accept_all_certs": True}, {"ssl_verify_mode": SSL_VERIFY_NONE}) {
+            assertThrows("GRPC-SSL-OPTION-ERROR", "root_certs", sub () {
+                new GrpcChannel("https://" + hosts.good, with_ca, off);
+            });
+        }
+        accepted("root_certs with a manager that verifies", nothing sub () {
+            call(new GrpcChannel("https://" + hosts.good, with_ca,
+                {"accept_all_certs": False, "ssl_verify_mode": SSL_VERIFY_PEER}));
+        });
     }
 
     invalidOptions() {

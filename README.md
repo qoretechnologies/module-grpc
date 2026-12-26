@@ -172,13 +172,18 @@ int port = server.addSecurePort("localhost:0", <GrpcSslOptions>{
     "server_key": key,
 });
 
-# Client with HTTPS
-GrpcChannel channel("https://localhost:50051");
+# Client with HTTPS: the server's certificate must be issued by the given CA
+GrpcChannel channel("https://localhost:50051", <GrpcChannelOptions>{
+    "ssl": <GrpcSslOptions>{
+        "root_certs": ReadOnlyFile::readTextFile("ca.crt"),
+    },
+});
 ```
 
-A channel for an `https://` target accepts every server certificate unless `root_certs` or `verify_mode` is set.  For
-mutual TLS, set `root_certs` and `require_client_auth` on the secure port, and `client_cert` and `client_key` on the
-channel.
+A channel for an `https://` target verifies the certificate and the host name of the server by default: against the CA
+certificates in `root_certs`, or against those of the system if `root_certs` is not set.  Setting `verify_mode` to
+`SSL_VERIFY_NONE` accepts every certificate, which is for local test servers only.  For mutual TLS, set `root_certs` and
+`require_client_auth` on the secure port, and `client_cert` and `client_key` on the channel.
 
 ### Metadata and Timeouts
 

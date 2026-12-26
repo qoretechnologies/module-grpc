@@ -348,8 +348,8 @@ public class SalesforcePubSubClient {
     #! Returns the options of the gRPC channel of a client of the endpoint \a url
     /** An \c https endpoint is a public Salesforce host, so its certificate is verified against
         the system CA store unless the \c "channel_options" constructor option already names a
-        verification mode.  GrpcChannel accepts all certificates by default, which is appropriate
-        for a local test server but not for a production org.  The other options are kept as given.
+        verification mode, also if the TLS verification mode of the process accepts all certificates,
+        which a GrpcChannel without a verification mode follows.  The other options are kept as given.
 
         @param url the endpoint of the channel
         @param opts the constructor options; \c "channel_options" gives the options of the channel
