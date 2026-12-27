@@ -97,11 +97,11 @@ hardlink -t -O %{buildroot}%{_licensedir}/%{name} %{buildroot}%{_datadir}/qore/m
 install -d %{buildroot}%{_docdir}/%{name}-doc
 cp -a build/docs %{buildroot}%{_docdir}/%{name}-doc/
 install -d %{buildroot}%{_docdir}/%{name}-doc/examples/interop
-cp -a test/*.qtest test/*.proto test/certs %{buildroot}%{_docdir}/%{name}-doc/examples/
+cp -a test/*.qtest test/*.q test/*.proto test/certs %{buildroot}%{_docdir}/%{name}-doc/examples/
 cp -a test/pyarrow_flight_client.py test/pyarrow_flight_server.py %{buildroot}%{_docdir}/%{name}-doc/examples/
 cp -a test/interop/interop_server.py %{buildroot}%{_docdir}/%{name}-doc/examples/interop/
 # Installed examples resolve the distribution interpreters independently of PATH.
-sed -i '1s|^#!/usr/bin/env qore$|#!/usr/bin/qore|' %{buildroot}%{_docdir}/%{name}-doc/examples/*.qtest
+sed -i '1s|^#!/usr/bin/env qore$|#!/usr/bin/qore|' %{buildroot}%{_docdir}/%{name}-doc/examples/*.qtest %{buildroot}%{_docdir}/%{name}-doc/examples/*.q
 sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3|' \
   %{buildroot}%{_docdir}/%{name}-doc/examples/*.py \
   %{buildroot}%{_docdir}/%{name}-doc/examples/interop/*.py

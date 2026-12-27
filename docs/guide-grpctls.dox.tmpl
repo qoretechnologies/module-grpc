@@ -22,14 +22,92 @@ server.start();
     @section grpctlsclient Client TLS
 
     @code{.py}
-# Connect via HTTPS (accepts all certs by default)
-GrpcChannel channel("https://localhost:50051");
+# Connect via HTTPS: the server's certificate and host name are verified against the CA certificates of the system
+GrpcChannel channel("https://grpc.example.com:50051");
 
-# Or with strict certificate verification
+# Or against the given CA certificates only
 GrpcChannel channel("https://localhost:50051", <GrpcChannelOptions>{
     "ssl": <GrpcSslOptions>{
         "root_certs": ReadOnlyFile::readTextFile("ca.crt"),
     },
 });
+
+# Accept any certificate: for a local test server only
+GrpcChannel channel("https://localhost:50051", <GrpcChannelOptions>{
+    "ssl": <GrpcSslOptions>{
+        "verify_mode": SSL_VERIFY_NONE,
+    },
+});
     @endcode
+
+    With \c root_certs, the chain of the server's certificate must end in one of these root CA certificates; those of
+    the system are not used.  An intermediate CA certificate alone admits no server and no client.  Set \c verify_mode
+    to \c SSL_VERIFY_PEER without \c root_certs to verify the server with the CA certificates of the system.
+
+    @section grpctlsmutual Client certificates (mutual TLS)
+
+    @code{.py}
+# The server accepts only clients with a certificate that is issued by this CA
+int port = server.addSecurePort("localhost:0", <GrpcSslOptions>{
+    "server_cert": cert,
+    "server_key": key,
+    "root_certs": ReadOnlyFile::readTextFile("client-ca.crt"),
+    "require_client_auth": True,
+});
+
+# The client presents its certificate
+GrpcChannel channel("https://localhost:" + port, <GrpcChannelOptions>{
+    "ssl": <GrpcSslOptions>{
+        "root_certs": ReadOnlyFile::readTextFile("ca.crt"),
+        "client_cert": ReadOnlyFile::readTextFile("client.crt"),
+        "client_key": ReadOnlyFile::readTextFile("client.key"),
+    },
+});
+    @endcode
+
+    A client without such a certificate is refused in the TLS handshake, and no handler gets its calls.  With
+    \c root_certs but without \c require_client_auth, a client without a certificate is accepted, and one with a
+    certificate of another issuer is refused.  \c require_client_auth needs \c root_certs: the CA certificates of the
+    system would admit every client with a certificate of a public CA.
+
+    @section grpctlsoptions Which options apply where
+
+    |!Option|!Secure port|!Channel (\c https)
+    |\c server_cert, \c server_key|required|error
+    |\c root_certs|CA certificates for the certificates of clients|CA certificates for the server's certificate
+    |\c require_client_auth|needs \c root_certs|error
+    |\c client_cert, \c client_key|error|only together
+    |\c verify_mode|error|not \c SSL_VERIFY_NONE with \c root_certs
+
+    \c server_cert and \c client_cert can have more than one certificate, which are all sent: the certificate itself
+    first, then that of each issuer in turn, without the root CA's.  The keys must not be encrypted: there is no
+    option for a password.
+
+    An option that cannot be applied raises \c GRPC-SSL-OPTION-ERROR when the port is added or the channel is created,
+    also a key that is not the key of its certificate, and an option for a target without TLS.  An option of the other
+    side that asks for nothing (an empty text, @ref False or \c SSL_VERIFY_NONE) is accepted.  A target without a
+    scheme (ex: \c "host:50051") is reached with TLS.
+
+    A key of a type that %Qore cannot sign certificates with (ex: Ed448, or RSA-PSS for another hash than SHA-256) is
+    refused for a certificate with an EC, RSA or Ed25519 key; with a certificate of another type, a wrong key is not
+    found then, and every TLS handshake fails.
+
+    @section grpctlsconnection TLS Options of Connections
+
+    The \c grpcs:// and \c flights:// connections take the TLS client options of the HTTP connection schemes:
+    - \c ssl_verify_cert: if \c True, the server is always verified; if \c False, it is not verified; if not set, the
+      process-wide TLS verification mode applies, which verifies the server by default
+    - \c ssl_ca_file, \c ssl_ca_path, \c ssl_ca_cert_data, \c ssl_trust_store: the CA certificates that the server is
+      verified against
+    - \c ssl_pinned_cert: the only certificate that is accepted from the server
+    - \c ssl_cert_path, \c ssl_cert_data, \c ssl_key_path, \c ssl_key_data, \c ssl_key_password: the client
+      certificate and its private key
+
+    The data providers take them in the \c tls_options option.
+
+    The @ref Grpc::GrpcChannel "GrpcChannel" constructor takes such options for its connection manager as an own
+    argument.  CA certificates are never ignored there: \c GRPC-SSL-OPTION-ERROR is raised for CA certificates of the
+    manager with a \c verify_mode of the channel without \c SSL_VERIFY_PEER, for \c root_certs with manager options
+    that turn the verification off, for \c root_certs together with CA certificates of the manager, and for a key with
+    the prefix \c ssl_ that is not an option of the manager, for example \c ssl_ca_cert_data.
 */

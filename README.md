@@ -98,7 +98,7 @@ server.wait();
 ```qore
 # Client
 GrpcClientStream stream = client.serverStream("ListItems", {"category": "books"});
-while (*hash<auto> item = stream.read(5s)) {
+while (exists (*hash<auto> item = stream.read(5s))) {
     printf("Item: %y\n", item);
 }
 hash<GrpcCallResult> result = stream.finish();
@@ -125,7 +125,7 @@ hash<GrpcCallResult> result = stream.finish();
 server.registerHandler("MyService", "Upload",
     hash<auto> sub(GrpcServerStream stream, hash<string, string> metadata) {
         int count = 0;
-        while (*hash<auto> msg = stream.read()) {
+        while (exists (*hash<auto> msg = stream.read())) {
             ++count;
         }
         return {"total": count};
@@ -155,7 +155,7 @@ hash<GrpcCallResult> result = stream.finish();
 # Server handler - echo each message immediately
 server.registerHandler("MyService", "Chat",
     sub(GrpcServerStream stream, hash<string, string> metadata) {
-        while (*hash<auto> msg = stream.read()) {
+        while (exists (*hash<auto> msg = stream.read())) {
             stream.write({"text": "Echo: " + msg.text});
         }
     });
@@ -172,9 +172,18 @@ int port = server.addSecurePort("localhost:0", <GrpcSslOptions>{
     "server_key": key,
 });
 
-# Client with HTTPS
-GrpcChannel channel("https://localhost:50051");
+# Client with HTTPS: the server's certificate must be issued by the given CA
+GrpcChannel channel("https://localhost:50051", <GrpcChannelOptions>{
+    "ssl": <GrpcSslOptions>{
+        "root_certs": ReadOnlyFile::readTextFile("ca.crt"),
+    },
+});
 ```
+
+A channel for an `https://` target verifies the certificate and the host name of the server by default: against the CA
+certificates in `root_certs`, or against those of the system if `root_certs` is not set.  Setting `verify_mode` to
+`SSL_VERIFY_NONE` accepts every certificate, which is for local test servers only.  For mutual TLS, set `root_certs` and
+`require_client_auth` on the secure port, and `client_cert` and `client_key` on the channel.
 
 ### Metadata and Timeouts
 

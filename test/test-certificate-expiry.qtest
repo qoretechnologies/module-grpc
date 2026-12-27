@@ -20,6 +20,9 @@ class TestCertificateExpiryTest inherits QUnit::Test {
         const Extensions = ("qtest", "qr", "q", "ql", "qm", "qc", "qclass", "qfd", "pem", "crt", "cer", "key", "txt",
             "json", "yaml", "yml", "js", "ts", "py", "java", "sh");
 
+        #! the certificate that tests use as an expired one
+        const ExpiredFile = "certs/tls/expired.pem";
+
         #! files larger than this are not searched
         const MaxFileSize = 4 * 1024 * 1024;
     }
@@ -41,6 +44,10 @@ class TestCertificateExpiryTest inherits QUnit::Test {
                 ++count;
                 SSLCertificate cert(pem);
                 date not_after = cert.getNotAfterDate();
+                if (path == root + "/" + ExpiredFile) {
+                    assertLt(now_us(), not_after, ExpiredFile + " is expired");
+                    continue;
+                }
                 if (not_after < limit) {
                     expiring += sprintf("%s: %y expires %s", path.substr(root.size() + 1), cert.getInfo().subject,
                         not_after.format("YYYY-MM-DD"));

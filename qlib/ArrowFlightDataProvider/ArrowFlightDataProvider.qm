@@ -27,12 +27,12 @@
 %allow-weak-references
 
 %requires(reexport) DataProvider
-%requires(reexport) ConnectionProvider
+%requires(reexport) ConnectionProvider >= 3.5
 %requires grpc
-%requires GrpcUtil
+%requires GrpcUtil >= 1.4
 
 module ArrowFlightDataProvider {
-    version = "1.1";
+    version = "1.2";
     desc = "User module providing a data provider API for Arrow Flight services";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-grpc";

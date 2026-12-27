@@ -346,9 +346,8 @@ public class ArrowFlightTest inherits QUnit::Test {
         assertTrue(method_names.contains("DoAction"), "has DoAction");
         assertTrue(method_names.contains("ListActions"), "has ListActions");
 
-        # Verify cached schema is the same instance
-        ProtobufSchema schema2 = FlightProto::get();
-        assertTrue(schema == schema2, "cached schema");
+        # each client and server has a schema of its own
+        assertFalse(schema == FlightProto::get(), "not one schema for the process");
     }
 
     testPathDescriptor() {

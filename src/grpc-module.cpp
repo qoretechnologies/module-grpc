@@ -39,7 +39,7 @@ QoreNamespace GrpcNs("Qore::Grpc");
 
 extern "C" DLLEXPORT void grpc_qore_module_desc(QoreModuleInfo& mod_info) {
     mod_info.name = "grpc";
-    mod_info.version = "1.0.0";
+    mod_info.version = "1.0.1";
     mod_info.desc = "Qore gRPC module providing Arrow IPC/schema support and gRPC types";
     mod_info.author = "Qore Technologies, s.r.o.";
     mod_info.url = "https://github.com/qoretechnologies/module-grpc";
@@ -81,6 +81,8 @@ static void grpc_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) {
     hashdeclGrpcSslOptions = init_hashdecl_GrpcSslOptions(GrpcNs);
     hashdeclGrpcChannelOptions = init_hashdecl_GrpcChannelOptions(GrpcNs);
     hashdeclGrpcServerOptions = init_hashdecl_GrpcServerOptions(GrpcNs);
+
+    GrpcNs.addSystemClass(initGrpcMessageLimitClass(GrpcNs));
 
     // Initialize Arrow hashdecls
     hashdeclArrowFieldInfo = init_hashdecl_ArrowFieldInfo(GrpcNs);

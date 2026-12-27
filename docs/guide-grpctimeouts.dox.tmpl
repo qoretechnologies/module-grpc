@@ -5,7 +5,10 @@
     @tableofcontents
 
     The client can set a timeout for gRPC calls. The server enforces the deadline — if the
-    handler exceeds it, the server returns @ref Qore::GRPC_STATUS_DEADLINE_EXCEEDED.
+    handler exceeds it, the server returns @ref Qore::GRPC_STATUS_DEADLINE_EXCEEDED.  The same status is returned if
+    the request of a unary or server-streaming call is not complete at the deadline; the reads of a client-streaming or
+    bidirectional handler raise \c GRPC-DEADLINE-EXCEEDED then.  See also \c max_request_time in
+    @ref grpclimitsguide.
 
     @code{.py}
 hash<GrpcCallOptions> opts = <GrpcCallOptions>{

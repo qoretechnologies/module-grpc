@@ -1,0 +1,713 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*
+    Copyright (C) 2026 Qore Technologies, s.r.o., all rights reserved
+
+    gRPC TLS option test suite: certificates of servers and clients (qore#10179)
+*/
+
+%modern
+
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+%requires Util
+%requires FsUtil
+
+%requires protobuf
+%requires grpc
+%requires GrpcUtil
+%requires GrpcServerUtil
+
+%exec-class GrpcTlsTest
+
+#! A disposable CA with one server and one client certificate, created with the openssl executable
+class TestCa {
+    public {
+        #! The CA certificate
+        string ca;
+        #! The server certificate for 127.0.0.1 and ::1, and its key
+        string server_cert;
+        string server_key;
+        #! The client certificate and its key
+        string client_cert;
+        string client_key;
+    }
+
+    private {
+        string dir;
+        string name;
+    }
+
+    constructor(string dir, string name) {
+        self.dir = dir;
+        self.name = name;
+        write("ca.cnf", sprintf("[req]\ndistinguished_name = dn\nx509_extensions = v3\nprompt = no\n[dn]\nCN = %s\n"
+            "[v3]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n"
+            "subjectKeyIdentifier = hash\n", name));
+        run(sprintf("req -config %s -new -x509 -newkey rsa:2048 -nodes -keyout %s -out %s -days 2",
+            path("ca.cnf"), path("ca.key"), path("ca.pem")));
+        ca = read("ca.pem");
+        issue("server", 1, "serverAuth");
+        issue("client", 2, "clientAuth");
+        server_cert = read("server.pem");
+        server_key = read("server.key");
+        client_cert = read("client.pem");
+        client_key = read("client.key");
+    }
+
+    #! Issues a certificate
+    /** @param leaf the name of the files
+        @param serial the serial number
+        @param usage the extended key usage, or "CA" for an intermediate CA certificate
+        @param names the subject alternative names
+        @param issuer the name of the files of the issuer
+    */
+    issue(string leaf, int serial, string usage, string names = "IP:127.0.0.1,IP:::1", string issuer = "ca") {
+        write(leaf + ".cnf", sprintf("[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = %s %s\n", name, leaf));
+        write(leaf + ".ext", "[v3]\nauthorityKeyIdentifier = keyid:always\n" + (usage == "CA"
+            ? "basicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n"
+                "subjectKeyIdentifier = hash\n"
+            : sprintf("basicConstraints = critical,CA:FALSE\nextendedKeyUsage = %s\nsubjectAltName = %s\n", usage,
+                names)));
+        run(sprintf("req -config %s -new -newkey rsa:2048 -nodes -keyout %s -out %s", path(leaf + ".cnf"),
+            path(leaf + ".key"), path(leaf + ".csr")));
+        run(sprintf("x509 -req -in %s -CA %s -CAkey %s -set_serial %d -out %s -days 2 -extfile %s -extensions v3",
+            path(leaf + ".csr"), path(issuer + ".pem"), path(issuer + ".key"), serial, path(leaf + ".pem"),
+            path(leaf + ".ext")));
+    }
+
+    private string file(string n) {
+        return dir + "/" + name + "-" + n;
+    }
+
+    #! Returns the path of a file, quoted for the shell
+    string path(string n) {
+        return "'" + replace(file(n), "'", "'\\''") + "'";
+    }
+
+    #! Returns the text of a file
+    string read(string n) {
+        return ReadOnlyFile::readTextFile(file(n));
+    }
+
+    private write(string n, string text) {
+        File f();
+        f.open2(file(n), O_CREAT | O_EXCL | O_WRONLY, 0600);
+        f.write(text);
+        f.close();
+    }
+
+    static run(string args) {
+        if (int rc = system("openssl " + args + " >/dev/null 2>&1")) {
+            throw "TEST-CERTIFICATE-ERROR", sprintf("openssl %s: exit code %d", args, rc);
+        }
+    }
+}
+
+public class GrpcTlsTest inherits QUnit::Test {
+    private {
+        ProtobufSchema schema;
+        TmpDir dir();
+        #! The CA of the server
+        TestCa server_ca;
+        #! The CA of the clients that are admitted
+        TestCa clients;
+        #! Another CA
+        TestCa other;
+
+        const Refused = "refused";
+
+        #! the errors of a refused TLS connection
+        const Refusal = "SOCKET-SSL-ERROR|HTTP2-CONNECTION-CLOSED";
+
+        #! the error of a client that refuses the certificate of the server
+        const NotVerified = "certificate verify failed";
+    }
+
+    constructor() : Test("GrpcTls", "1.0", \ARGV) {
+        schema = new ProtobufSchema(get_script_dir(), "test.proto");
+        addTestCase("client certificates", \clientCertTest());
+        addTestCase("client certificates that are optional", \optionalCertTest());
+        addTestCase("Arrow Flight server", \flightTest());
+        addTestCase("listeners with the same port", \samePortTest());
+        addTestCase("ports added by several threads", \concurrentPortsTest());
+        addTestCase("root certificates of a channel", \channelRootsTest());
+        addTestCase("the name in the certificate of a server", \serverNameTest());
+        addTestCase("certificate chains in one text", \chainTest());
+        addTestCase("types and forms of keys", \keyTypesTest());
+        addTestCase("options of a secure port that are refused", \serverOptionsTest());
+        addTestCase("options of a channel that are refused", \channelOptionsTest());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        if (system("command -v openssl >/dev/null 2>&1")) {
+            testSkip("the openssl executable is needed to create certificates");
+        }
+        server_ca = new TestCa(dir.path, "main");
+        clients = new TestCa(dir.path, "clients");
+        other = new TestCa(dir.path, "other");
+    }
+
+    #! Returns the options of the server with the given options for client certificates
+    private hash<GrpcSslOptions> serverOptions(hash<auto> opts = {}) {
+        return cast<hash<GrpcSslOptions>>({
+            "server_cert": server_ca.server_cert,
+            "server_key": server_ca.server_key,
+        } + opts);
+    }
+
+    #! Returns the options of a channel that verifies the server and presents the certificate of the CA, if any
+    private hash<GrpcSslOptions> channelOptions(*TestCa ca) {
+        return cast<hash<GrpcSslOptions>>({"root_certs": server_ca.ca}
+            + (ca ? {"client_cert": ca.client_cert, "client_key": ca.client_key} : {}));
+    }
+
+    #! Returns the answer to a call on a new channel, or "refused" if the TLS connection was refused
+    /** A refusal by the client has the reason in the error; one by the server is a TLS alert, or the connection is
+        closed before the client reads it.  A timeout is no refusal
+    */
+    private string call(string url, *hash<GrpcSslOptions> ssl, string reason = Refusal) {
+        GrpcChannel channel(url, <GrpcChannelOptions>{"ssl": ssl});
+        on_exit channel.shutdown();
+        GrpcClient client(channel, schema, "TestService");
+        try {
+            hash<GrpcCallResult> rv = client.call("UnaryCall", {"name": "x"}, <GrpcCallOptions>{"timeout_ms": 30000});
+            assertEq(GRPC_STATUS_OK, rv.status_code, rv.status_message);
+            return rv.body.message;
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("GRPC-ERROR", ex.err, ex.desc);
+            assertRegex(reason, ex.desc);
+            return Refused;
+        }
+    }
+
+    #! Returns a server whose handler counts its calls
+    private GrpcServer getServer(Counter calls) {
+        GrpcServer server(schema);
+        server.registerHandler("TestService", "UnaryCall",
+            hash<auto> sub (hash<auto> request, hash<string, string> metadata) {
+                calls.inc();
+                return {"message": "hello " + request.name, "status": 0};
+            });
+        return server;
+    }
+
+    clientCertTest() {
+        # the CA certificates can be several in one text
+        foreach string roots in ((clients.ca, server_ca.ca + clients.ca)) {
+            Counter calls();
+            GrpcServer server = getServer(calls);
+            int port = server.addSecurePort("127.0.0.1:0", serverOptions({
+                "root_certs": roots,
+                "require_client_auth": True,
+            }));
+            server.start();
+            on_exit server.shutdown();
+            string url = sprintf("https://127.0.0.1:%d", port);
+
+            assertEq(Refused, call(url, channelOptions()), "no certificate");
+            assertEq(Refused, call(url), "no certificate, no TLS options");
+            assertEq(Refused, call(url, channelOptions(other)), "a certificate of another issuer");
+            assertEq(0, calls.getCount(), "no handler was called");
+            assertEq("hello x", call(url, channelOptions(clients)), "a right certificate");
+            assertEq(1, calls.getCount());
+            # a refused client changes nothing for the others
+            assertEq(Refused, call(url, channelOptions(other)));
+            assertEq("hello x", call(url, channelOptions(clients)));
+            assertEq(2, calls.getCount());
+        }
+
+        # the option set to False asks for no certificate
+        Counter calls();
+        GrpcServer server = getServer(calls);
+        int port = server.addSecurePort("127.0.0.1:0", serverOptions({"require_client_auth": False}));
+        server.start();
+        on_exit server.shutdown();
+        assertEq("hello x", call(sprintf("https://127.0.0.1:%d", port), channelOptions()));
+        assertEq("hello x", call(sprintf("https://127.0.0.1:%d", port), channelOptions(other)));
+    }
+
+    optionalCertTest() {
+        Counter calls();
+        GrpcServer server = getServer(calls);
+        int port = server.addSecurePort("127.0.0.1:0", serverOptions({"root_certs": clients.ca}));
+        server.start();
+        on_exit server.shutdown();
+        string url = sprintf("https://127.0.0.1:%d", port);
+        assertEq("hello x", call(url, channelOptions()), "no certificate");
+        assertEq("hello x", call(url, channelOptions(clients)), "a right certificate");
+        assertEq(2, calls.getCount());
+        assertEq(Refused, call(url, channelOptions(other)), "a certificate of another issuer");
+        assertEq(2, calls.getCount(), "no handler was called");
+    }
+
+    flightTest() {
+        ArrowFlightServer server();
+        Counter calls();
+        server.registerAction("count", "counts", auto sub (auto body) {
+            calls.inc();
+            return "done";
+        });
+        int port = server.addSecurePort("127.0.0.1:0", serverOptions({
+            "root_certs": clients.ca,
+            "require_client_auth": True,
+        }));
+        server.start();
+        on_exit server.shutdown();
+        code list_actions = string sub (*TestCa ca) {
+            GrpcChannel channel(sprintf("https://127.0.0.1:%d", port),
+                <GrpcChannelOptions>{"ssl": channelOptions(ca)});
+            on_exit channel.shutdown();
+            ArrowFlightClient client(channel);
+            try {
+                return (map $1.type, client.listActions())[0] ?? "none";
+            } catch (hash<ExceptionInfo> ex) {
+                assertRegex(Refusal, ex.err + ": " + ex.desc);
+                return Refused;
+            }
+        };
+        assertEq(Refused, list_actions(), "no certificate");
+        assertEq(Refused, list_actions(other), "a certificate of another issuer");
+        assertEq("count", list_actions(clients), "a right certificate");
+
+        assertThrows("GRPC-SSL-OPTION-ERROR", "root_certs", sub () {
+            server.addSecurePort("127.0.0.1:0", serverOptions({"require_client_auth": True}));
+        });
+    }
+
+    samePortTest() {
+        Counter calls();
+        GrpcServer server = getServer(calls);
+        int port = server.addInsecurePort("127.0.0.1:0");
+        try {
+            server.addSecurePort(sprintf("[::1]:%d", port), serverOptions({
+                "root_certs": clients.ca,
+                "require_client_auth": True,
+            }));
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("GRPC-BIND-ERROR", ex.err);
+            testSkip("the port cannot be bound on ::1: " + ex.desc);
+        }
+        server.start();
+        on_exit server.shutdown();
+        assertEq("hello x", call(sprintf("http://127.0.0.1:%d", port)), "listener without TLS");
+        assertEq(Refused, call(sprintf("https://[::1]:%d", port), channelOptions()), "no certificate");
+        assertEq("hello x", call(sprintf("https://[::1]:%d", port), channelOptions(clients)), "a right certificate");
+        assertEq(2, calls.getCount());
+    }
+
+    #! Each secure port keeps its own rules for client certificates when several threads add ports
+    concurrentPortsTest() {
+        Counter calls();
+        GrpcServer server = getServer(calls);
+        int threads = 4;
+        int ports = 25;
+        Queue secure();
+        Counter start(1);
+        Counter done();
+        for (int i = 0; i < threads; ++i) {
+            done.inc();
+            background sub () {
+                on_exit done.dec();
+                start.waitForZero();
+                for (int p = 0; p < ports; ++p) {
+                    server.addInsecurePort("127.0.0.1:0");
+                    secure.push(server.addSecurePort("127.0.0.1:0", serverOptions({
+                        "root_certs": clients.ca,
+                        "require_client_auth": True,
+                    })));
+                }
+            }();
+        }
+        start.dec();
+        done.waitForZero();
+        assertEq(threads * ports, secure.size());
+        server.start();
+        on_exit server.shutdown();
+        list<int> open = ();
+        list<int> admitted = ();
+        int answered = 0;
+        while (!secure.empty()) {
+            int port = secure.get();
+            # the server closes a connection without TLS, which can also be reset
+            if (call(sprintf("http://127.0.0.1:%d", port), NOTHING,
+                    Refusal + "|SOCKET-RECV-ERROR|SOCKET-SEND-ERROR") != Refused) {
+                open += port;
+            }
+            if (call(sprintf("https://127.0.0.1:%d", port)) != Refused) {
+                admitted += port;
+            }
+            assertEq(answered, calls.getCount(), "no handler was called");
+            assertEq("hello x", call(sprintf("https://127.0.0.1:%d", port), channelOptions(clients)),
+                "a right certificate");
+            assertEq(++answered, calls.getCount());
+        }
+        assertEq((), open, "secure ports that take a call without TLS");
+        assertEq((), admitted, "secure ports that take a call without a client certificate");
+        assertEq(threads * ports, answered);
+    }
+
+    #! A server whose certificate is issued by the right CA for another name is refused
+    #! Adds a secure port on 127.0.0.1, and for a host name also on ::1 if the machine has this address
+    private int addNamePorts(GrpcServer server, string host, hash<GrpcSslOptions> opts) {
+        int port = server.addSecurePort("127.0.0.1:0", opts);
+        if (host != "localhost" || !hasIpv6Loopback()) {
+            return port;
+        }
+        # another process can have the same port on ::1
+        foreach int i in (xrange(20)) {
+            try {
+                server.addSecurePort(sprintf("[::1]:%d", port), opts);
+                return port;
+            } catch (hash<ExceptionInfo> ex) {
+                assertEq("GRPC-BIND-ERROR", ex.err, ex.desc);
+            }
+            port = server.addSecurePort("127.0.0.1:0", opts);
+        }
+        throw "TEST-ERROR", "no port is free on both loopback addresses";
+    }
+
+    #! Returns True if a server can listen on ::1
+    private bool hasIpv6Loopback() {
+        try {
+            Socket s();
+            s.bindINET("::1", "0", False, AF_INET6);
+            return True;
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
+    }
+
+    serverNameTest() {
+        int serial = 10;
+        foreach hash<auto> i in ({
+            "right address": {"host": "127.0.0.1", "names": "IP:127.0.0.1"},
+            "wrong address": {"host": "127.0.0.1", "names": "IP:127.0.0.2", "error": "IP address mismatch"},
+            "host name only": {"host": "127.0.0.1", "names": "DNS:localhost", "error": "IP address mismatch"},
+            "right host name": {"host": "localhost", "names": "DNS:localhost"},
+            "wrong host name": {"host": "localhost", "names": "DNS:server.example.com", "error": "hostname mismatch"},
+        }.pairIterator()) {
+            string leaf = "name-" + ++serial;
+            server_ca.issue(leaf, serial, "serverAuth", i.value.names);
+            Counter calls();
+            GrpcServer server = getServer(calls);
+            int port = addNamePorts(server, i.value.host, <GrpcSslOptions>{
+                "server_cert": server_ca.read(leaf + ".pem"),
+                "server_key": server_ca.read(leaf + ".key"),
+            });
+            server.start();
+            on_exit server.shutdown();
+            string url = sprintf("https://%s:%d", i.value.host, port);
+            assertEq(i.value.error ? Refused : "hello x", call(url, channelOptions(), i.value.error ?? Refusal), i.key);
+            assertEq(i.value.error ? 0 : 1, calls.getCount(), i.key + ": calls of the handler");
+        }
+    }
+
+    #! A server and a client send the intermediate CA certificates that follow their own one
+    chainTest() {
+        TestCa ca(dir.path, "chain");
+        ca.issue("inter", 11, "CA");
+        ca.issue("server-leaf", 12, "serverAuth", "IP:127.0.0.1", "inter");
+        ca.issue("client-leaf", 13, "clientAuth", "IP:127.0.0.1", "inter");
+        string inter = ca.read("inter.pem");
+        # with and without the intermediate certificate of the server
+        foreach string more in ((inter, "")) {
+            Counter calls();
+            GrpcServer server = getServer(calls);
+            int port = server.addSecurePort("127.0.0.1:0", <GrpcSslOptions>{
+                "server_cert": ca.read("server-leaf.pem") + more,
+                "server_key": ca.read("server-leaf.key"),
+                "root_certs": ca.ca,
+                "require_client_auth": True,
+            });
+            server.start();
+            on_exit server.shutdown();
+            string url = sprintf("https://127.0.0.1:%d", port);
+            # without the intermediate certificate of the server, the client refuses it
+            string reason = more ? Refusal : NotVerified;
+            code connect = string sub (string client_more) {
+                return call(url, <GrpcSslOptions>{
+                    "root_certs": ca.ca,
+                    "client_cert": ca.read("client-leaf.pem") + client_more,
+                    "client_key": ca.read("client-leaf.key"),
+                }, reason);
+            };
+            assertEq(more ? "hello x" : Refused, connect(inter), "the client sends the chain");
+            assertEq(more ? 1 : 0, calls.getCount());
+            assertEq(Refused, connect(""), "the client sends only its own certificate");
+            assertEq(more ? 1 : 0, calls.getCount());
+        }
+    }
+
+    channelRootsTest() {
+        Counter calls();
+        GrpcServer server = getServer(calls);
+        int port = server.addSecurePort("127.0.0.1:0", serverOptions());
+        server.start();
+        on_exit server.shutdown();
+        string url = sprintf("https://127.0.0.1:%d", port);
+
+        assertEq("hello x", call(url, <GrpcSslOptions>{"root_certs": server_ca.ca}), "the CA of the server");
+        assertEq("hello x", call(url, <GrpcSslOptions>{"root_certs": other.ca + server_ca.ca}), "two CA certificates");
+        assertEq("hello x", call(url, <GrpcSslOptions>{"root_certs": server_ca.ca, "verify_mode": SSL_VERIFY_PEER}));
+        assertEq("hello x", call(replace(url, "https", "HTTPS"), <GrpcSslOptions>{"root_certs": server_ca.ca}));
+        assertEq(Refused, call(url, NOTHING, NotVerified), "verification by default");
+        assertEq("hello x", call(url, <GrpcSslOptions>{"verify_mode": SSL_VERIFY_NONE}));
+        assertEq(5, calls.getCount());
+        assertEq(Refused, call(url, <GrpcSslOptions>{"root_certs": other.ca}, NotVerified), "another CA");
+        assertEq(Refused, call(url, <GrpcSslOptions>{"verify_mode": SSL_VERIFY_PEER}, NotVerified),
+            "the CAs of the system");
+        assertEq("hello x", call(url, <GrpcSslOptions>{"root_certs": server_ca.ca,
+            "verify_mode": SSL_VERIFY_FAIL_IF_NO_PEER_CERT}));
+        assertEq(Refused, call(url, <GrpcSslOptions>{"root_certs": other.ca,
+            "verify_mode": SSL_VERIFY_FAIL_IF_NO_PEER_CERT}, NotVerified));
+        assertEq(6, calls.getCount());
+
+        # a target without a scheme is reached with TLS
+        string target = sprintf("127.0.0.1:%d", port);
+        assertEq("hello x", call(target, <GrpcSslOptions>{"root_certs": server_ca.ca}), "no scheme");
+        assertEq(Refused, call(target, <GrpcSslOptions>{"root_certs": other.ca}, NotVerified),
+            "no scheme, another CA");
+        assertEq("hello x", call(target, <GrpcSslOptions>{"verify_mode": SSL_VERIFY_NONE}),
+            "no scheme, no verification");
+        assertEq(8, calls.getCount());
+        # without options, the verification mode of the process applies to every target with TLS
+        TlsVerifyMode mode = get_global_tls_verify_mode();
+        set_global_tls_verify_mode(TlsVerifyMode::Strict);
+        on_exit set_global_tls_verify_mode(mode);
+        assertEq(Refused, call(target, NOTHING, NotVerified), "no scheme, no options");
+        assertEq(Refused, call(replace(url, "https", "HTTPS"), NOTHING, NotVerified), "HTTPS, no options");
+        assertEq(Refused, call(url, NOTHING, NotVerified), "https, no options");
+        assertEq(8, calls.getCount());
+        set_global_tls_verify_mode(TlsVerifyMode::Tolerant);
+        assertEq("hello x", call(target), "no scheme, no options, tolerant");
+        assertEq("hello x", call(replace(url, "https", "HTTPS")), "HTTPS, no options, tolerant");
+        assertEq("hello x", call(url), "https, no options, tolerant");
+        assertEq(11, calls.getCount());
+
+        assertTrue(GrpcChannel::hasTls("https://a"));
+        assertTrue(GrpcChannel::hasTls("HTTPS://a"));
+        assertTrue(GrpcChannel::hasTls("a:50051"));
+        assertFalse(GrpcChannel::hasTls("http://a"));
+        assertFalse(GrpcChannel::hasTls("HTTP://a"));
+        assertFalse(GrpcChannel::hasTls("http://socket=%2ftmp%2fx/"));
+    }
+
+    #! Returns the text of a file that openssl writes
+    private string getText(string name, string args) {
+        string path = dir.path + "/" + name;
+        TestCa::run(sprintf(args, "'" + replace(path, "'", "'\\''") + "'"));
+        return ReadOnlyFile::readTextFile(path);
+    }
+
+    #! Returns a key in PEM format
+    private string getKey(string name, string args) {
+        return getText(name + ".key", "genpkey " + args + " -out %s");
+    }
+
+    #! Returns a self-signed certificate for the key in the file
+    private string getCert(string name, string key_file) {
+        return getText(name + ".pem", sprintf("req -x509 -new -key '%s/%s' -subj /CN=127.0.0.1 -days 2 -addext "
+            "subjectAltName=IP:127.0.0.1 -out ", replace(dir.path, "'", "'\\''"), key_file) + "%s");
+    }
+
+    keyTypesTest() {
+        hash<string, hash<string, string>> pairs;
+        foreach hash<auto> i in ({
+            "ec": "-algorithm EC -pkeyopt ec_paramgen_curve:P-256",
+            "ec-other": "-algorithm EC -pkeyopt ec_paramgen_curve:P-256",
+            "rsa": "-algorithm RSA -pkeyopt rsa_keygen_bits:2048",
+            "ed25519": "-algorithm ED25519",
+            "ed25519-other": "-algorithm ED25519",
+            "ed448": "-algorithm ED448",
+        }.pairIterator()) {
+            pairs{i.key} = {"key": getKey(i.key, i.value), "cert": getCert(i.key, i.key + ".key")};
+        }
+        # the certificate has the public key in the compressed form, and the file of the key has the other one;
+        # the first byte of the compressed form depends on the last bit of the key: with a key that ends with 1, it is
+        # not the one that a constant could give by chance
+        string ec = "ec";
+        while (!(new SSLCertificate(pairs.ec.cert).getPublicKey()[90] & 1)) {
+            ec += "-";
+            pairs.ec = {"key": getKey(ec, "-algorithm EC -pkeyopt ec_paramgen_curve:P-256"),
+                "cert": getCert(ec, ec + ".key")};
+        }
+        getText("ec-short.key", sprintf("pkey -in '%s/%s.key' -ec_conv_form compressed -out ",
+            replace(dir.path, "'", "'\\''"), ec) + "%s");
+        pairs."ec-short" = {"key": pairs.ec.key, "cert": getCert("ec-short", "ec-short.key")};
+        assertNeq(new SSLCertificate(pairs.ec.cert).getPublicKey(),
+            new SSLCertificate(pairs."ec-short".cert).getPublicKey(), "two forms of the key");
+
+        Counter calls();
+        GrpcServer server = getServer(calls);
+        hash<string, int> ports = map {
+            $1.key: server.addSecurePort("127.0.0.1:0", <GrpcSslOptions>{
+                "server_cert": $1.value.cert,
+                "server_key": $1.value.key,
+            }),
+        }, pairs.pairIterator();
+        server.start();
+        on_exit server.shutdown();
+        foreach hash<auto> i in (ports.pairIterator()) {
+            assertEq("hello x", call(sprintf("https://127.0.0.1:%d", i.value), <GrpcSslOptions>{
+                "root_certs": pairs{i.key}.cert,
+                "client_cert": pairs{i.key}.cert,
+                "client_key": pairs{i.key}.key,
+            }), i.key);
+        }
+
+        # a key with a password cannot be used
+        string encrypted = getText("rsa-enc.key", sprintf("pkcs8 -topk8 -in '%s/rsa.key' -passout pass:test -out ",
+            replace(dir.path, "'", "'\\''")) + "%s");
+        assertRegex("ENCRYPTED PRIVATE KEY", encrypted);
+        assertThrows("GRPC-SSL-OPTION-ERROR", "\"server_key\" option is not valid", sub () {
+            new GrpcServer(schema).addSecurePort("127.0.0.1:0", <GrpcSslOptions>{
+                "server_cert": pairs.rsa.cert,
+                "server_key": encrypted,
+            });
+        });
+        assertThrows("GRPC-SSL-OPTION-ERROR", "\"client_key\" option is not valid", sub () {
+            new GrpcChannel("https://127.0.0.1:1", <GrpcChannelOptions>{"ssl": <GrpcSslOptions>{
+                "client_cert": pairs.rsa.cert,
+                "client_key": encrypted,
+            }});
+        });
+
+        foreach list<string> names in ((
+            ("ec", "ec-other"), ("ec-short", "ec-other"), ("ec", "rsa"), ("rsa", "ec"), ("ed25519", "ed25519-other"),
+            ("rsa", "ed448"), ("ec", "ed448"), ("ed25519", "ed448"),
+        )) {
+            assertThrows("GRPC-SSL-OPTION-ERROR", "is not the key", sub () {
+                new GrpcServer(schema).addSecurePort("127.0.0.1:0", <GrpcSslOptions>{
+                    "server_cert": pairs{names[0]}.cert,
+                    "server_key": pairs{names[1]}.key,
+                });
+            });
+        }
+    }
+
+    serverOptionsTest() {
+        GrpcServer server(schema);
+        hash<string, hash<auto>> wrong = {
+            "server_cert": {"server_cert": NOTHING},
+            "server_key": {"server_key": ""},
+            "root_certs": {"require_client_auth": True},
+            "\"root_certs\" option has no": {"root_certs": "", "require_client_auth": True},
+            "client_cert": {"client_cert": clients.client_cert},
+            "client_key": {"client_key": clients.client_key},
+            "verify_mode": {"verify_mode": SSL_VERIFY_PEER},
+            "\"server_key\" is not the key": {"server_key": other.server_key},
+            "\"server_cert\" option is not valid": {"server_cert": "no certificate"},
+            "\"server_key\" option is not valid": {"server_key": "no key"},
+        };
+        foreach hash<auto> i in (wrong.pairIterator()) {
+            assertThrows("GRPC-SSL-OPTION-ERROR", i.key, sub () {
+                server.addSecurePort("127.0.0.1:0", serverOptions(i.value));
+            });
+        }
+        # neither text without a certificate nor a private key is a CA certificate
+        foreach string roots in (("no certificate", clients.client_key, clients.ca + clients.client_key)) {
+            assertThrows("GRPC-SSL-OPTION-ERROR", "\"root_certs\" option must have", sub () {
+                server.addSecurePort("127.0.0.1:0", serverOptions({"root_certs": roots}));
+            });
+        }
+        # no port is bound for a refused one
+        int free;
+        {
+            Socket sock();
+            sock.bindINET("127.0.0.1", "0");
+            free = sock.getPort();
+        }
+        assertThrows("GRPC-SSL-OPTION-ERROR", sub () {
+            server.addSecurePort(sprintf("127.0.0.1:%d", free), serverOptions({"require_client_auth": True}));
+        });
+        assertEq(free, server.addInsecurePort(sprintf("127.0.0.1:%d", free)));
+        # options that ask for nothing are not refused
+        assertGt(0, server.addSecurePort("127.0.0.1:0", serverOptions({
+            "client_cert": "",
+            "client_key": "",
+            "verify_mode": SSL_VERIFY_NONE,
+            "require_client_auth": False,
+        })));
+        Counter calls();
+        server = getServer(calls);
+        assertThrows("GRPC-SSL-OPTION-ERROR", sub () {
+            server.addSecurePort("127.0.0.1:0", serverOptions({"require_client_auth": True}));
+        });
+        int port = server.addSecurePort("127.0.0.1:0", serverOptions({
+            "root_certs": clients.ca,
+            "require_client_auth": True,
+        }));
+        server.start();
+        on_exit server.shutdown();
+        assertEq(Refused, call(sprintf("https://127.0.0.1:%d", port), channelOptions()));
+        assertEq("hello x", call(sprintf("https://127.0.0.1:%d", port), channelOptions(clients)));
+    }
+
+    channelOptionsTest() {
+        hash<string, hash<auto>> wrong = {
+            "server_cert": {"server_cert": server_ca.server_cert},
+            "server_key": {"server_key": server_ca.server_key},
+            "require_client_auth": {"require_client_auth": True},
+            "given together": {"client_cert": clients.client_cert},
+            "must be given together": {"client_key": clients.client_key},
+            "does not verify": {"root_certs": server_ca.ca, "verify_mode": SSL_VERIFY_NONE},
+            "has no certificate": {"root_certs": ""},
+            "\"client_key\" is not the key": {"client_cert": clients.client_cert, "client_key": other.client_key},
+            "\"client_cert\" option is not valid": {"client_cert": "none", "client_key": clients.client_key},
+            "client_cert\" and": {"client_cert": "", "client_key": ""},
+            "invalid value -1": {"verify_mode": -1},
+            "invalid value 16": {"verify_mode": 16},
+            "invalid value 4294967296": {"verify_mode": 1 << 32},
+            "invalid value 4294967297": {"root_certs": server_ca.ca, "verify_mode": (1 << 32) + 1},
+            "\"verify_mode\" option has the invalid value -1": {"root_certs": server_ca.ca, "verify_mode": -1},
+        };
+        foreach hash<auto> i in (wrong.pairIterator()) {
+            assertThrows("GRPC-SSL-OPTION-ERROR", i.key, sub () {
+                hash<GrpcSslOptions> ssl = cast<hash<GrpcSslOptions>>(i.value);
+                new GrpcChannel("https://127.0.0.1:1", <GrpcChannelOptions>{"ssl": ssl});
+            });
+        }
+        assertThrows("GRPC-SSL-OPTION-ERROR", sub () {
+            new GrpcChannel("https://127.0.0.1:1", <GrpcChannelOptions>{
+                "ssl": <GrpcSslOptions>{"root_certs": "no certificate"},
+            });
+        });
+        # a target without TLS; the error does not show the credentials of the URL
+        try {
+            new GrpcChannel("http://user:secret@127.0.0.1:1", <GrpcChannelOptions>{
+                "ssl": <GrpcSslOptions>{"verify_mode": SSL_VERIFY_PEER},
+            });
+            fail("an option without TLS was accepted");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("GRPC-SSL-OPTION-ERROR", ex.err);
+            assertRegex("verify_mode", ex.desc);
+            assertFalse(ex.desc.find("secret") >= 0);
+        }
+        # the first call reports a target that is not valid
+        foreach string target in (("http://", "http://[::1", "https://[::1")) {
+            GrpcChannel invalid(target);
+            on_exit invalid.shutdown();
+            assertThrows("HTTPCLIENT-URL-ERROR", sub () {
+                new GrpcClient(invalid, schema, "TestService").call("UnaryCall", {"name": "x"});
+            });
+        }
+        # options that ask for nothing are not refused
+        hash<GrpcSslOptions> nothing_set = <GrpcSslOptions>{
+            "server_cert": "",
+            "require_client_auth": False,
+            "verify_mode": SSL_VERIFY_NONE,
+        };
+        foreach string target in (("http://127.0.0.1:1", "https://127.0.0.1:1")) {
+            GrpcChannel unused(target, <GrpcChannelOptions>{"ssl": nothing_set});
+            unused.shutdown();
+            assertEq(target, unused.target());
+        }
+        GrpcChannel channel("http://127.0.0.1:1", <GrpcChannelOptions>{"ssl": <GrpcSslOptions>{}});
+        channel.shutdown();
+        assertEq("http://127.0.0.1:1", channel.target());
+    }
+}

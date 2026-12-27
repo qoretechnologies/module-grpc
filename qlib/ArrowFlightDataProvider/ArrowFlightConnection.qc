@@ -39,6 +39,11 @@ public class ArrowFlightConnection inherits ConnectionProvider::AbstractConnecti
     }
 
     public {
+        #! The TLS client options of the connection, with the names and the meaning of the HTTP connection schemes
+        const TlsOptions = ("ssl_ca_cert_data", "ssl_ca_file", "ssl_ca_path", "ssl_cert_data", "ssl_cert_path",
+            "ssl_key_data", "ssl_key_password", "ssl_key_path", "ssl_pinned_cert", "ssl_trust_store",
+            "ssl_verify_cert");
+
         #! Connection scheme info
         const ConnectionScheme = ConnectionProvider::connection_scheme_presentation("ArrowFlightDataProvider",
             "ArrowFlightConnection", "en", <ConnectionSchemeInfo>{
@@ -81,7 +86,7 @@ public class ArrowFlightConnection inherits ConnectionProvider::AbstractConnecti
                     "desc": "The default timeout for Arrow Flight calls in milliseconds",
                     "default_value": 30000,
                 },
-            },
+            } + HttpConnection::ConnectionScheme.options{TlsOptions},
         });
     }
 
@@ -129,6 +134,10 @@ public class ArrowFlightConnection inherits ConnectionProvider::AbstractConnecti
             provider_opts.timeout_ms = self.opts.timeout_ms;
         }
         provider_opts += getChannelOptions();
+        *hash<auto> tls_options = self.opts{TlsOptions};
+        if (tls_options) {
+            provider_opts.tls_options = tls_options;
+        }
         return new ArrowFlightDataProvider(provider_opts);
     }
 
@@ -149,7 +158,8 @@ public class ArrowFlightConnection inherits ConnectionProvider::AbstractConnecti
         @return a GrpcChannel object for this connection
     */
     private GrpcChannel getImpl(bool connect = True, *hash<auto> rtopts) {
-        return new GrpcChannel(getHttpUrl(), getChannelOptions());
+        return new GrpcChannel(getHttpUrl(), getChannelOptions(),
+            HttpConnection::getAsyncTlsManagerOptions(self.opts{TlsOptions}));
     }
 
     #! Pings the server: makes an HTTP/2 connection to it

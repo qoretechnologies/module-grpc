@@ -13,10 +13,10 @@ qlib/SalesforcePubSubDataProvider/
   SalesforcePubSubEventDataProvider    one per channel; DelayedObservable, DPAT_EVENT
   SalesforcePubSubSubscription         flow control, keepalive, replay, reconnect, token refresh
   SalesforcePubSubClient               call metadata, GetSchema + Avro schema cache, GetTopic
-  SalesforcePubSubProto                the vendored pubsub_api.proto as a cached ProtobufSchema
+  SalesforcePubSubProto                the vendored pubsub_api.proto as a ProtobufSchema
         |
 GrpcAsyncClientStream (qlib/GrpcUtil)  bidirectional streaming on the async I/O controller
-protobuf (builtin)                     pubsub_api.proto loaded at runtime
+protobuf (builtin)                     pubsub_api.proto parsed for each client
 avro (builtin) + AvroUtil              event payload decode and the DataProvider type mapping
 SalesforceRestClient (Qore library)    OAuth2, the org identity, describeGlobal
 ```
@@ -198,20 +198,23 @@ An entry that cannot be decoded is passed through unchanged rather than dropped:
 behind it means the bitmap and the schema disagree, and a consumer that sees `"0x40000"` can tell
 something is wrong, where an empty list would assert that nothing changed.
 
-### The vendored proto is a file, not a string constant
+### The vendored proto is a file and a constant with the same text
 
-`pubsub_api.proto` is vendored verbatim from `forcedotcom/pub-sub-api` under **CC0-1.0** and loaded
-from disk with `get_script_dir()`. The `*.proto` resource globs in `cmake/QoreMacros.cmake` install
-it both next to the AOT `.qmod` in `lib64/qore-modules/SalesforcePubSubDataProvider/` and next to
-the source `.qm` in `share/qore-modules/SalesforcePubSubDataProvider/`, so `get_script_dir()` finds
-it whichever form is loaded.
+`pubsub_api.proto` is vendored verbatim from `forcedotcom/pub-sub-api` under **CC0-1.0**, so that it can be compared
+with the upstream file. The module does not read it: `PubSubProtoDefinition` (`SalesforcePubSubProtoDefinition.qc`) has
+the same text, and `testVendoredProto` compares the two, so an update changes both. Reading the file at the first use
+failed if the sandbox of the first caller allows no file access.
+
+`SalesforcePubSubProto::get()` returns a new schema for each client. An object belongs to the sandbox of the code that
+it is created for, so one schema for the whole process belonged to the first caller, and a trusted build that another
+isolation domain called could not use it (`SANDBOX-ISOLATION-ERROR`, qore#10220).
 
 ### The Pub/Sub endpoint's certificate is verified
 
 `GrpcSslOptions::verify_mode` is honoured by `GrpcChannel`, and `SalesforcePubSubClient` sets
-`SSL_VERIFY_PEER` for any `https` endpoint, so `api.pubsub.salesforce.com` is verified against the
-system CA store rather than accepted unconditionally. `GrpcChannel`'s permissive default is
-unchanged, which is what a local test server needs.
+`SSL_VERIFY_PEER` for any endpoint that is reached with TLS (`GrpcChannel::hasTls()`), so
+`api.pubsub.salesforce.com` is verified against the system CA store rather than accepted unconditionally.
+`GrpcChannel`'s permissive default is unchanged, which is what a local test server needs.
 
 ## Not implemented
 

@@ -76,7 +76,7 @@ public class ArrowFlightClient {
         hash<auto> request = criteria ?? {"expression": binary()};
         GrpcClientStream stream = m_client.serverStream("ListFlights", request, opts);
         list<hash<auto>> flights = ();
-        while (*hash<auto> info = stream.read(30s)) {
+        while (exists (*hash<auto> info = stream.read(30s))) {
             flights += info;
         }
         checkFinish(stream, "ListFlights");
@@ -139,7 +139,7 @@ public class ArrowFlightClient {
     list<hash<auto>> listActions(*hash<GrpcCallOptions> opts) {
         GrpcClientStream stream = m_client.serverStream("ListActions", {}, opts);
         list<hash<auto>> actions = ();
-        while (*hash<auto> action_type = stream.read(30s)) {
+        while (exists (*hash<auto> action_type = stream.read(30s))) {
             actions += action_type;
         }
         checkFinish(stream, "ListActions");
@@ -204,7 +204,7 @@ public class ArrowFlightClient {
     list<hash<auto>> doAction(hash<auto> action, *hash<GrpcCallOptions> opts) {
         GrpcClientStream stream = m_client.serverStream("DoAction", action, opts);
         list<hash<auto>> results = ();
-        while (*hash<auto> result = stream.read(30s)) {
+        while (exists (*hash<auto> result = stream.read(30s))) {
             results += result;
         }
         checkFinish(stream, "DoAction");

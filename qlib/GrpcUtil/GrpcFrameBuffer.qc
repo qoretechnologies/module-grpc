@@ -40,7 +40,7 @@ public namespace Grpc {
     @code{.py}
 GrpcFrameBuffer fb();
 fb.add(chunk);
-while (*binary payload = fb.takeFrame()) {
+while (exists (*binary payload = fb.takeFrame())) {
     hash<auto> msg = schema.decode(type, payload);
 }
     @endcode
@@ -118,6 +118,13 @@ public class GrpcFrameBuffer {
             consumed = 0;
         }
         return payload;
+    }
+
+    #! Returns True if the header of the next frame is available and marks its payload as compressed
+    /** @since %GrpcUtil 1.2
+    */
+    bool nextCompressed() {
+        return size() >= 5 && buf[consumed] != 0;
     }
 
     #! Returns True if a complete frame is available

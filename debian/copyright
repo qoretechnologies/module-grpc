@@ -14,6 +14,13 @@ Comment: Upstream schema and license:
  https://github.com/developerforce/pub-sub-api/blob/main/pubsub_api.proto
  https://github.com/developerforce/pub-sub-api/blob/main/LICENSE
 
+Files: qlib/SalesforcePubSubDataProvider/SalesforcePubSubProtoDefinition.qc
+Copyright: 2026 Qore Technologies, s.r.o.
+           Salesforce, Inc.
+License: MIT and CC0-1.0
+Comment: The Qore wrapper is MIT; the embedded definition is the text of
+ pubsub_api.proto (see above)
+
 Files: qlib/GrpcUtil/FlightProto.qc
 Copyright: 2026 Qore Technologies, s.r.o.
            2016-2026 The Apache Software Foundation

@@ -30,7 +30,7 @@ public namespace Grpc {
     @par Example:
     @code{.py}
 ProtobufSchema schema(test_dir, "service.proto");
-GrpcChannel channel("https://localhost:50051");
+GrpcChannel channel("https://grpc.example.com:50051");
 GrpcClient client(channel, schema, "mypackage.MyService");
 
 hash<GrpcCallResult> result = client.call("SayHello", {"name": "World"});

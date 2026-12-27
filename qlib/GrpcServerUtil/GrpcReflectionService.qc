@@ -146,6 +146,14 @@ public class GrpcReflectionService {
 
         #! Cached list of fully-qualified service names from the user schema
         list<string> m_service_names;
+
+        #! The longest time of a reflection call in milliseconds
+        int m_max_call_time = MaxCallTime;
+    }
+
+    public {
+        #! The longest time of a reflection call in milliseconds (two minutes)
+        const MaxCallTime = 120000;
     }
 
     #! Creates a GrpcReflectionService for the given user schema
@@ -205,8 +213,22 @@ public class GrpcReflectionService {
     }
 
     #! Handles the bidirectional ServerReflectionInfo stream
+    /** @throw GRPC-DEADLINE-EXCEEDED the client did not end its requests in the longest time of a call
+    */
     private handleReflectionInfo(GrpcServerStream stream) {
-        while (*hash<auto> req = stream.read()) {
+        date end = now_us() + milliseconds(m_max_call_time);
+        while (True) {
+            int remaining_ms = ((end - now_us()).durationMicroseconds() + 999) / 1000;
+            if (remaining_ms <= 0) {
+                throw "GRPC-DEADLINE-EXCEEDED", "the reflection call takes too long";
+            }
+            *hash<auto> req = stream.read(milliseconds(min(remaining_ms, 30000)));
+            if (!exists req) {
+                if (!stream.readsDone() && now_us() >= end) {
+                    continue;
+                }
+                break;
+            }
             try {
                 hash<auto> response = processRequest(req);
                 stream.write(response);

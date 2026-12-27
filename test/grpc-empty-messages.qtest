@@ -1,0 +1,566 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*
+    Copyright (C) 2026 Qore Technologies, s.r.o., all rights reserved
+
+    Tests for streamed gRPC messages with no fields (google.protobuf.Empty)
+    or all fields in unset oneof groups, which encode to 0 bytes and decode to
+    an empty hash {} (qoretechnologies/qore#10088).
+*/
+
+%modern
+
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+%requires Util
+%requires FsUtil
+%requires DataProvider
+%requires protobuf
+%requires grpc
+%requires GrpcUtil
+%requires GrpcServerUtil
+%requires AsyncSocketIo
+%requires HttpClientIo
+%requires GrpcDataProvider
+
+%exec-class GrpcEmptyMessagesTest
+
+class EmptyTestObserver inherits DataProvider::Observer {
+    private {
+        code cb;
+    }
+
+    constructor(code cb) {
+        self.cb = cb;
+    }
+
+    update(string event_id, hash<auto> data_) {
+        cb(event_id, data_);
+    }
+}
+
+const EmptyProto = "syntax = \"proto3\";\npackage google.protobuf;\nmessage Empty {}\n";
+
+const ServiceProto = "syntax = \"proto3\";\n"
+    "package emptytest;\n"
+    "import \"google/protobuf/empty.proto\";\n"
+    "\n"
+    "message Item {\n"
+    "    oneof payload {\n"
+    "        string name = 1;\n"
+    "        int32 id = 2;\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "message PatternRequest {\n"
+    "    string pattern = 1;\n"
+    "}\n"
+    "\n"
+    "message CountReply {\n"
+    "    int32 count = 1;\n"
+    "    repeated string names = 2;\n"
+    "}\n"
+    "\n"
+    "service EmptyTestService {\n"
+    "    rpc ClientStream (stream Item) returns (CountReply);\n"
+    "    rpc ServerStream (PatternRequest) returns (stream Item);\n"
+    "    rpc BidiStream (stream Item) returns (stream Item);\n"
+    "    rpc EmptyClientStream (stream google.protobuf.Empty) returns (CountReply);\n"
+    "    rpc EmptyServerStream (google.protobuf.Empty) returns (stream google.protobuf.Empty);\n"
+    "    rpc EmptyBidiStream (stream google.protobuf.Empty) returns (stream google.protobuf.Empty);\n"
+    "    rpc SlowServerStream (PatternRequest) returns (stream Item);\n"
+    "}\n";
+
+class GrpcEmptyMessagesTest inherits QUnit::Test {
+    private {
+        TmpDir tmp;
+        ProtobufSchema schema;
+        GrpcServer server;
+        GrpcChannel channel;
+        int port;
+        *Counter cancel_gate;
+        *Counter timeout_gate;
+
+        #! Message sequences exercising empty messages first, middle, last, and all-empty
+        const Patterns = {
+            "empty_first": ({}, {"name": "a"}),
+            "empty_middle": ({"name": "a"}, {}, {"name": "b"}),
+            "empty_last": ({"name": "a"}, {}),
+            "all_empty_two": ({}, {}),
+            "all_empty_three": ({}, {}, {}),
+        };
+    }
+
+    constructor() : Test("GrpcEmptyMessagesTest", "1.0", \ARGV) {
+        addTestCase("empty messages encode to 0 bytes and decode to empty hash", \encodingSanityTest());
+        addTestCase("buffered GrpcServerStream read() with empty messages", \bufferedServerStreamTest());
+        addTestCase("client streaming with empty messages (live)", \clientStreamingTest());
+        addTestCase("server streaming with empty messages (live)", \serverStreamingTest());
+        addTestCase("bidirectional streaming with empty messages (live, batched and interactive)", \bidiStreamingTest());
+        addTestCase("google.protobuf.Empty in client, server, and bidi streams", \googleProtobufEmptyTest());
+        addTestCase("GrpcMethodDataProvider returns one record per empty message", \dataProviderTest());
+        addTestCase("GrpcStreamEventDataProvider emits empty message events", \streamEventDataProviderTest());
+        addTestCase("GrpcAsyncClientStream delivers empty messages", \asyncClientStreamTest());
+        addTestCase("cancel after empty message returns GRPC_STATUS_CANCELLED", \cancelAfterEmptyTest());
+        addTestCase("timeout after empty message leaves readsDone() false until EOF", \timeoutAfterEmptyTest());
+
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        tmp = new TmpDir("grpc-empty-msg-");
+        mkdir(tmp.path + "/google");
+        mkdir(tmp.path + "/google/protobuf");
+        {
+            File f();
+            f.open2(tmp.path + "/google/protobuf/empty.proto", O_CREAT | O_WRONLY | O_TRUNC);
+            f.write(EmptyProto);
+        }
+        {
+            File f();
+            f.open2(tmp.path + "/empty_stream.proto", O_CREAT | O_WRONLY | O_TRUNC);
+            f.write(ServiceProto);
+        }
+        schema = new ProtobufSchema(tmp.path, "empty_stream.proto");
+
+        server = new GrpcServer(schema);
+
+        # ClientStream: read all Item messages (including empty ones)
+        server.registerHandler("EmptyTestService", "ClientStream",
+            hash<auto> sub (GrpcServerStream stream, hash<string, string> metadata) {
+                list<string> names = ();
+                int count = 0;
+                while (exists (*hash<auto> msg = stream.read(10s))) {
+                    ++count;
+                    names += msg.name ?? "<default>";
+                }
+                return {"count": count, "names": names};
+            });
+
+        # ServerStream: write the requested pattern of Item messages
+        server.registerHandler("EmptyTestService", "ServerStream",
+            sub (hash<auto> request, GrpcServerStream stream, hash<string, string> metadata) {
+                list<hash<auto>> msgs = Patterns{request.pattern};
+                foreach hash<auto> m in (msgs) {
+                    stream.write(m);
+                }
+            });
+
+        # BidiStream: echo every Item message back as it arrives
+        server.registerHandler("EmptyTestService", "BidiStream",
+            sub (GrpcServerStream stream, hash<string, string> metadata) {
+                while (exists (*hash<auto> msg = stream.read(10s))) {
+                    stream.write(msg);
+                }
+            });
+
+        # google.protobuf.Empty handlers
+        server.registerHandler("EmptyTestService", "EmptyClientStream",
+            hash<auto> sub (GrpcServerStream stream, hash<string, string> metadata) {
+                int count = 0;
+                while (exists (*hash<auto> msg = stream.read(10s))) {
+                    ++count;
+                }
+                return {"count": count};
+            });
+
+        server.registerHandler("EmptyTestService", "EmptyServerStream",
+            sub (hash<auto> request, GrpcServerStream stream, hash<string, string> metadata) {
+                for (int i = 0; i < 3; ++i) {
+                    stream.write({});
+                }
+            });
+
+        server.registerHandler("EmptyTestService", "EmptyBidiStream",
+            sub (GrpcServerStream stream, hash<string, string> metadata) {
+                while (exists (*hash<auto> msg = stream.read(10s))) {
+                    stream.write({});
+                }
+            });
+
+        server.registerHandler("EmptyTestService", "SlowServerStream",
+            sub (hash<auto> request, GrpcServerStream stream, hash<string, string> metadata) {
+                stream.write({});
+                if (request.pattern == "timeout") {
+                    if (timeout_gate) {
+                        timeout_gate.waitForZero(10s);
+                    }
+                    stream.write({"name": "after-timeout"});
+                    stream.write({});
+                } else if (request.pattern == "cancel") {
+                    if (cancel_gate) {
+                        cancel_gate.waitForZero(10s);
+                    }
+                }
+            });
+
+        port = server.addInsecurePort("127.0.0.1:0");
+        server.start();
+        channel = new GrpcChannel(sprintf("http://127.0.0.1:%d", port));
+    }
+
+    globalTearDown() {
+        if (channel) {
+            channel.shutdown();
+        }
+        if (server) {
+            server.shutdown();
+        }
+        delete tmp;
+    }
+
+    private static list<string> expectedNames(list<hash<auto>> msgs) {
+        return map $1.name ?? "<default>", msgs;
+    }
+
+    encodingSanityTest() {
+        binary b_item = schema.encode("emptytest.Item", {});
+        assertEq(0, b_item.size(), "unset-oneof Item encodes to 0 bytes");
+        hash<auto> d_item = schema.decode("emptytest.Item", b_item);
+        assertEq({}, d_item, "decoded unset-oneof Item is empty hash");
+        assertFalse(boolean(d_item), "empty hash is falsy in Qore");
+        assertTrue(exists d_item, "exists is True for empty hash");
+
+        binary b_empty = schema.encode("google.protobuf.Empty", {});
+        assertEq(0, b_empty.size(), "google.protobuf.Empty encodes to 0 bytes");
+        hash<auto> d_empty = schema.decode("google.protobuf.Empty", b_empty);
+        assertEq({}, d_empty, "decoded google.protobuf.Empty is empty hash");
+        assertFalse(boolean(d_empty), "decoded Empty hash is falsy in Qore");
+    }
+
+    bufferedServerStreamTest() {
+        Socket dummy_sock();
+        dummy_sock.bind("127.0.0.1:0");
+        on_exit dummy_sock.close();
+        AsyncSocketIo::AsyncHttp2ServerStream dummy_async(dummy_sock, 1, new Queue(-1));
+        foreach hash<auto> pair in (Patterns.pairIterator()) {
+            list<hash<auto>> input = pair.value;
+            GrpcServerStream stream(dummy_async, schema, "emptytest.Item", "emptytest.Item", {}, input);
+            list<hash<auto>> got = ();
+            assertFalse(stream.readsDone(), pair.key + ": readsDone False before reading");
+            while (exists (*hash<auto> msg = stream.read())) {
+                got += msg;
+            }
+            assertTrue(stream.readsDone(), pair.key + ": readsDone True after draining");
+            assertEq(input.size(), got.size(), pair.key + ": buffered count");
+            assertEq(input, got, pair.key + ": buffered messages in exact order");
+        }
+
+        # Buffered google.protobuf.Empty stream
+        list<hash<auto>> empties = ({}, {}, {});
+        GrpcServerStream estream(dummy_async, schema, "google.protobuf.Empty", "google.protobuf.Empty", {}, empties);
+        list<hash<auto>> egot = ();
+        while (exists (*hash<auto> msg = estream.read())) {
+            egot += msg;
+        }
+        assertTrue(estream.readsDone());
+        assertEq(empties, egot, "buffered google.protobuf.Empty messages");
+    }
+
+    clientStreamingTest() {
+        GrpcClient client(channel, schema, "EmptyTestService");
+        foreach hash<auto> pair in (Patterns.pairIterator()) {
+            list<hash<auto>> msgs = pair.value;
+            GrpcClientStream stream = client.clientStream("ClientStream");
+            foreach hash<auto> m in (msgs) {
+                stream.write(m);
+            }
+            stream.writesDone();
+            hash<GrpcCallResult> res = stream.finish();
+            assertEq(GRPC_STATUS_OK, res.status_code, pair.key + ": status OK");
+            assertEq(msgs.size(), res.body.count, pair.key + ": server received all messages");
+            assertEq(expectedNames(msgs), res.body.names, pair.key + ": server saw exact order");
+        }
+    }
+
+    serverStreamingTest() {
+        GrpcClient client(channel, schema, "EmptyTestService");
+        foreach hash<auto> pair in (Patterns.pairIterator()) {
+            list<hash<auto>> expected = pair.value;
+            GrpcClientStream stream = client.serverStream("ServerStream", {"pattern": pair.key});
+            list<hash<auto>> got = ();
+            while (exists (*hash<auto> msg = stream.read(10s))) {
+                got += msg;
+            }
+            assertTrue(stream.readsDone(), pair.key + ": readsDone True after server stream");
+            hash<GrpcCallResult> res = stream.finish();
+            assertEq(GRPC_STATUS_OK, res.status_code, pair.key + ": status OK");
+            assertEq(expected.size(), got.size(), pair.key + ": client received all messages");
+            assertEq(expectedNames(expected), expectedNames(got), pair.key + ": exact message order");
+            assertTrue(exists res.body, pair.key + ": finish().body exists even when last message is empty");
+            assertEq(expected.last(), res.body, pair.key + ": finish().body matches last message");
+        }
+    }
+
+    bidiStreamingTest() {
+        GrpcClient client(channel, schema, "EmptyTestService");
+
+        # 1. Batched send then read loop
+        foreach hash<auto> pair in (Patterns.pairIterator()) {
+            list<hash<auto>> expected = pair.value;
+            GrpcClientStream stream = client.bidiStream("BidiStream");
+            foreach hash<auto> m in (expected) {
+                stream.write(m);
+            }
+            stream.writesDone();
+            list<hash<auto>> got = ();
+            while (exists (*hash<auto> msg = stream.read(10s))) {
+                got += msg;
+            }
+            assertTrue(stream.readsDone(), "batched " + pair.key + ": readsDone True");
+            hash<GrpcCallResult> res = stream.finish();
+            assertEq(GRPC_STATUS_OK, res.status_code, "batched " + pair.key + ": status OK");
+            assertEq(expected.size(), got.size(), "batched " + pair.key + ": count");
+            assertEq(expectedNames(expected), expectedNames(got), "batched " + pair.key + ": order");
+        }
+
+        # 2. Interactive interleaved write-read-write-read with empty messages first, middle, and last
+        {
+            list<hash<auto>> seq = ({}, {"name": "mid"}, {}, {"name": "end"}, {});
+            GrpcClientStream stream = client.bidiStream("BidiStream");
+            list<hash<auto>> got = ();
+            foreach hash<auto> m in (seq) {
+                stream.write(m);
+                *hash<auto> reply = stream.read(10s);
+                assertTrue(exists reply, sprintf("interactive reply exists for %y", m));
+                got += reply;
+            }
+            stream.writesDone();
+            assertNothing(stream.read(10s), "interactive EOF returns NOTHING");
+            assertTrue(stream.readsDone());
+            hash<GrpcCallResult> res = stream.finish();
+            assertEq(GRPC_STATUS_OK, res.status_code);
+            assertEq(expectedNames(seq), expectedNames(got), "interactive bidi order");
+        }
+    }
+
+    googleProtobufEmptyTest() {
+        GrpcClient client(channel, schema, "EmptyTestService");
+
+        # Client streaming of google.protobuf.Empty
+        {
+            GrpcClientStream stream = client.clientStream("EmptyClientStream");
+            for (int i = 0; i < 3; ++i) {
+                stream.write({});
+            }
+            stream.writesDone();
+            hash<GrpcCallResult> res = stream.finish();
+            assertEq(GRPC_STATUS_OK, res.status_code);
+            assertEq(3, res.body.count, "EmptyClientStream received 3 Empty messages");
+        }
+
+        # Server streaming of google.protobuf.Empty
+        {
+            GrpcClientStream stream = client.serverStream("EmptyServerStream", {});
+            list<hash<auto>> got = ();
+            while (exists (*hash<auto> msg = stream.read(10s))) {
+                got += msg;
+            }
+            assertTrue(stream.readsDone());
+            hash<GrpcCallResult> res = stream.finish();
+            assertEq(GRPC_STATUS_OK, res.status_code);
+            assertEq(({}, {}, {}), got, "EmptyServerStream returned 3 Empty hashes");
+        }
+
+        # Bidi streaming of google.protobuf.Empty
+        {
+            GrpcClientStream stream = client.bidiStream("EmptyBidiStream");
+            for (int i = 0; i < 3; ++i) {
+                stream.write({});
+                *hash<auto> reply = stream.read(10s);
+                assertTrue(exists reply, sprintf("EmptyBidiStream reply %d exists", i));
+                assertEq({}, reply);
+            }
+            stream.writesDone();
+            assertNothing(stream.read(10s));
+            hash<GrpcCallResult> res = stream.finish();
+            assertEq(GRPC_STATUS_OK, res.status_code);
+        }
+    }
+
+    dataProviderTest() {
+        GrpcDataProvider::GrpcDataProvider root({
+            "url": sprintf("http://127.0.0.1:%d", port),
+            "proto_path": tmp.path,
+            "proto_file": "empty_stream.proto",
+        });
+        AbstractDataProvider svc = root.getChildProvider("EmptyTestService");
+
+        # Server streaming via GrpcMethodDataProvider
+        AbstractDataProvider srv_dp = svc.getChildProvider("ServerStream");
+        foreach hash<auto> pair in (Patterns.pairIterator()) {
+            list<hash<auto>> expected = pair.value;
+            list<hash<auto>> got = srv_dp.doRequest({"pattern": pair.key});
+            assertEq(expected.size(), got.size(), "DP ServerStream " + pair.key + ": record count");
+            assertEq(expectedNames(expected), expectedNames(got), "DP ServerStream " + pair.key + ": order");
+        }
+
+        # Client streaming via GrpcMethodDataProvider
+        AbstractDataProvider cli_dp = svc.getChildProvider("ClientStream");
+        foreach hash<auto> pair in (Patterns.pairIterator()) {
+            list<hash<auto>> msgs = pair.value;
+            hash<auto> reply = cli_dp.doRequest({"messages": msgs});
+            assertEq(msgs.size(), reply.count, "DP ClientStream " + pair.key + ": count");
+            assertEq(expectedNames(msgs), reply.names, "DP ClientStream " + pair.key + ": order");
+        }
+
+        # Bidi streaming via GrpcMethodDataProvider
+        AbstractDataProvider bidi_dp = svc.getChildProvider("BidiStream");
+        foreach hash<auto> pair in (Patterns.pairIterator()) {
+            list<hash<auto>> expected = pair.value;
+            list<hash<auto>> got = bidi_dp.doRequest({"messages": expected});
+            assertEq(expected.size(), got.size(), "DP BidiStream " + pair.key + ": record count");
+            assertEq(expectedNames(expected), expectedNames(got), "DP BidiStream " + pair.key + ": order");
+        }
+
+        # google.protobuf.Empty via GrpcMethodDataProvider (all three streaming patterns)
+        AbstractDataProvider esrv_dp = svc.getChildProvider("EmptyServerStream");
+        assertEq(({}, {}, {}), esrv_dp.doRequest({}), "DP EmptyServerStream returns 3 records");
+
+        AbstractDataProvider ecli_dp = svc.getChildProvider("EmptyClientStream");
+        assertEq(3, ecli_dp.doRequest({"messages": ({}, {}, {})}).count, "DP EmptyClientStream receives 3 records");
+
+        AbstractDataProvider ebidi_dp = svc.getChildProvider("EmptyBidiStream");
+        assertEq(({}, {}, {}), ebidi_dp.doRequest({"messages": ({}, {}, {})}), "DP EmptyBidiStream returns 3 records");
+    }
+
+    streamEventDataProviderTest() {
+        GrpcDataProvider::GrpcDataProvider root({
+            "url": sprintf("http://127.0.0.1:%d", port),
+            "proto_path": tmp.path,
+            "proto_file": "empty_stream.proto",
+        });
+        AbstractDataProvider svc = root.getChildProvider("EmptyTestService");
+
+        foreach string pat in ("empty_first", "empty_middle", "all_empty_three") {
+            list<hash<auto>> expected = Patterns{pat};
+            GrpcStreamEventDataProvider event_dp = cast<GrpcStreamEventDataProvider>(
+                svc.getChildProvider("ServerStream").getChildProvider("events"));
+            list<hash<auto>> events = ();
+            Counter done(1);
+            EmptyTestObserver observer(sub (string event_id, hash<auto> data_) {
+                events += {"event_id": event_id, "data": data_};
+                if (event_id == EVENT_GRPC_STREAM_COMPLETE || event_id == EVENT_GRPC_STREAM_ERROR) {
+                    done.dec();
+                }
+            });
+            event_dp.setObserverRequest({"pattern": pat});
+            event_dp.registerObserver(observer);
+            event_dp.observersReady();
+            on_exit event_dp.stopEvents();
+
+            assertEq(0, done.waitForZero(10s), "event DP " + pat + " completed");
+            assertEq(expected.size() + 1, events.size(), "event DP " + pat + " event count");
+            list<hash<auto>> got = ();
+            for (int i = 0; i < expected.size(); ++i) {
+                assertEq(EVENT_GRPC_STREAM_MESSAGE, events[i].event_id);
+                got += events[i].data;
+            }
+            assertEq(expectedNames(expected), expectedNames(got), "event DP " + pat + " message order");
+            assertEq(EVENT_GRPC_STREAM_COMPLETE, events[expected.size()].event_id);
+        }
+
+        # google.protobuf.Empty via GrpcStreamEventDataProvider
+        {
+            GrpcStreamEventDataProvider event_dp = cast<GrpcStreamEventDataProvider>(
+                svc.getChildProvider("EmptyServerStream").getChildProvider("events"));
+            list<hash<auto>> events = ();
+            Counter done(1);
+            EmptyTestObserver observer(sub (string event_id, hash<auto> data_) {
+                events += {"event_id": event_id, "data": data_};
+                if (event_id == EVENT_GRPC_STREAM_COMPLETE || event_id == EVENT_GRPC_STREAM_ERROR) {
+                    done.dec();
+                }
+            });
+            event_dp.setObserverRequest({});
+            event_dp.registerObserver(observer);
+            event_dp.observersReady();
+            on_exit event_dp.stopEvents();
+
+            assertEq(0, done.waitForZero(10s), "event DP EmptyServerStream completed");
+            assertEq(4, events.size(), "event DP EmptyServerStream 3 messages + complete");
+            for (int i = 0; i < 3; ++i) {
+                assertEq(EVENT_GRPC_STREAM_MESSAGE, events[i].event_id);
+                assertEq({}, events[i].data);
+            }
+            assertEq(EVENT_GRPC_STREAM_COMPLETE, events[3].event_id);
+        }
+    }
+
+    asyncClientStreamTest() {
+        GrpcClient client(channel, schema, "EmptyTestService");
+        foreach hash<auto> pair in (Patterns.pairIterator()) {
+            list<hash<auto>> expected = pair.value;
+            Queue q();
+            GrpcAsyncClientStream stream = client.serverStreamAsync("ServerStream", {"pattern": pair.key},
+                NOTHING, <GrpcAsyncStreamOptions>{"queue": q});
+            list<hash<auto>> got = ();
+            while (exists (*hash<auto> ev = q.get(10s))) {
+                if (ev.event == GRPC_ASYNC_EVENT_MESSAGE) {
+                    got += ev.data;
+                }
+            }
+            assertEq(expected.size(), got.size(), "async " + pair.key + ": count");
+            assertEq(expectedNames(expected), expectedNames(got), "async " + pair.key + ": order");
+        }
+    }
+
+    cancelAfterEmptyTest() {
+        GrpcClient client(channel, schema, "EmptyTestService");
+        cancel_gate = new Counter(1);
+        on_exit {
+            cancel_gate.dec();
+            cancel_gate = NOTHING;
+        }
+        GrpcClientStream stream = client.serverStream("SlowServerStream", {"pattern": "cancel"});
+        *hash<auto> first = stream.read(10s);
+        assertTrue(exists first, "received initial empty message before cancel");
+        assertEq({}, first);
+        assertFalse(stream.readsDone(), "stream is still open after first empty message");
+
+        stream.cancel();
+        assertTrue(stream.readsDone(), "readsDone() is True after cancel");
+        hash<GrpcCallResult> res = stream.finish();
+        assertEq(GRPC_STATUS_CANCELLED, res.status_code, "cancel after empty message returns GRPC_STATUS_CANCELLED");
+    }
+
+    timeoutAfterEmptyTest() {
+        GrpcClient client(channel, schema, "EmptyTestService");
+        timeout_gate = new Counter(1);
+        bool gate_released = False;
+        on_exit {
+            if (!gate_released) {
+                timeout_gate.dec();
+            }
+            timeout_gate = NOTHING;
+        }
+        GrpcClientStream stream = client.serverStream("SlowServerStream", {"pattern": "timeout"});
+        *hash<auto> first = stream.read(10s);
+        assertTrue(exists first, "received first empty message before pause");
+        assertEq({}, first);
+        assertFalse(stream.readsDone(), "readsDone() is False after first empty message");
+
+        # Short read times out while server is waiting on timeout_gate: returns NOTHING with readsDone() == False
+        *hash<auto> timed_out = stream.read(150ms);
+        assertNothing(timed_out, "timeout returns NOTHING");
+        assertFalse(stream.readsDone(), "readsDone() distinguishes timeout from end-of-stream");
+
+        # Release server so it sends the remaining messages (non-empty + trailing empty) and closes
+        gate_released = True;
+        timeout_gate.dec();
+
+        *hash<auto> second = stream.read(10s);
+        assertEq({"name": "after-timeout"}, second, "received non-empty message after timeout");
+
+        *hash<auto> third = stream.read(10s);
+        assertTrue(exists third, "received trailing empty message after timeout");
+        assertEq({}, third);
+
+        assertNothing(stream.read(10s), "end-of-stream returns NOTHING");
+        assertTrue(stream.readsDone(), "readsDone() is True once all frames including empty ones are drained");
+        hash<GrpcCallResult> res = stream.finish();
+        assertEq(GRPC_STATUS_OK, res.status_code);
+    }
+}

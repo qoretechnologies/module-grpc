@@ -1,37 +1,91 @@
 /* Copyright (C) 2026 Qore Technologies, s.r.o. */
 
-/** @page grpclimitsguide Message and Body Size Limits
+/** @page grpclimitsguide Message, Body and Call Limits
 
     @tableofcontents
 
-    By default neither the server nor the client limits the size of the data it receives.  The server limits the
-    request data it holds in memory for a call with two
-    @ref Qore::Grpc::GrpcServerOptions "GrpcServerOptions":
-    - \c max_message_size: the maximum size in bytes of one request message, checked against the length declared
-      in the message's gRPC frame before the message is buffered
-    - \c max_request_body_size: the maximum size in bytes of a request body held in memory; it is also the
-      \c max_request_body_size of the server's HTTP/2 listeners, which limits the request data buffered for a
-      stream that has not yet been read.  The body of a unary or server-streaming call, which is read completely
-      before the handler is called, is limited as it is read.  The body of a client-streaming or bidirectional call
-      is read one message at a time, so only its messages are limited, by \c max_message_size
+    @section grpclimitsserver Server
 
-    A call that exceeds a limit fails with @ref Qore::GRPC_STATUS_RESOURCE_EXHAUSTED, and the rest of its
-    request is discarded.  A unary or server-streaming handler is not called.  In a client-streaming or bidirectional
-    handler, @ref Grpc::GrpcServerStream::read() "GrpcServerStream::read()" raises \c GRPC-RESOURCE-EXHAUSTED (a
-    message over \c max_message_size) or \c HTTP-BODY-TOO-LARGE (the listener's limit), and the stream returns no
-    further messages; if the handler does not catch the exception, the client receives
-    @ref Qore::GRPC_STATUS_RESOURCE_EXHAUSTED.
+    The server limits the requests that it receives with these @ref Qore::Grpc::GrpcServerOptions "GrpcServerOptions";
+    a value of 0 means no limit:
+    - \c max_message_size: the maximum size in bytes of one request message, checked against the length declared
+      in the message's gRPC frame before the message is buffered; the default is 4 MiB, and 64 MiB for an
+      @ref Grpc::ArrowFlightServer "ArrowFlightServer"
+    - \c max_message_values: the maximum number of values that one request message is decoded to; the default is
+      1,000,000.  A decoded message has a value for each field of its type, also for those that the serialized message
+      does not have; groups and extensions are counted, too.  A message with more than 100 levels of messages, itself
+      included, is refused as well.  A message that is not well-formed is refused
+    - \c max_concurrent_calls: the maximum number of calls at the same time, on all connections together; the default
+      is 1000.  An open stream is a call
+    - \c max_request_memory: the maximum memory in bytes for the request messages of all calls together, estimated
+      from the size and the number of values of the messages that are being received or handled; the default is 1 GiB.
+      A stream that waits for its next message uses none.  The estimate is made for types with fields of common name
+      lengths; messages of types with many fields that have very long names can need more
+    - \c max_request_time: the maximum time in milliseconds for the request of a unary or server-streaming call to
+      arrive; the default is 120,000 (two minutes), enough for a message of 4 MiB at 35 KB/s, and 600,000 (ten
+      minutes) for an @ref Grpc::ArrowFlightServer "ArrowFlightServer".  A server that allows larger messages may need
+      more.  With 0, the time is limited only by the deadline of the call and by 30 seconds without data
+    - \c max_request_body_size: (no limit by default) the maximum size in bytes of a request body held in memory; it
+      is also the \c max_request_body_size of the server's HTTP/2 listeners, which limits the request data buffered
+      for a stream that has not yet been read.  The body of a unary or server-streaming call, which is read completely
+      before the handler is called, is limited as it is read.  The body of a client-streaming or bidirectional call is
+      read one message at a time, so only its messages are limited, by \c max_message_size
+
+    A call whose request does not arrive in time fails with @ref Qore::GRPC_STATUS_DEADLINE_EXCEEDED.  The reads of a
+    client-streaming or bidirectional handler raise \c GRPC-DEADLINE-EXCEEDED at the deadline of the call; messages that
+    arrived but were not read are discarded then.  Without a deadline, the handler decides how long a stream stays
+    open.  A call of the server's reflection service ends after two minutes
+    (@ref Grpc::GrpcReflectionService::MaxCallTime "MaxCallTime"), or after 30 seconds without a request.
+
+    The limits are for the whole server: no client has a share of its own, so one client can use all calls or all memory
+    that the server allows.  Use \c authorize to accept only calls of clients that may do that.
+
+    A call that exceeds another limit fails with @ref Qore::GRPC_STATUS_RESOURCE_EXHAUSTED, and the rest of its request
+    is discarded.  A unary or server-streaming handler is not called.  In a client-streaming or bidirectional handler,
+    @ref Grpc::GrpcServerStream::read() "GrpcServerStream::read()" raises \c GRPC-RESOURCE-EXHAUSTED (a message over a
+    limit) or \c HTTP-BODY-TOO-LARGE (the listener's limit), and the stream returns no further messages; if the
+    handler does not catch the exception, the client receives @ref Qore::GRPC_STATUS_RESOURCE_EXHAUSTED.  The number
+    of connections is not limited.
+
+    The server resets the stream of a \c CONNECT request for a protocol (RFC 8441): it opens no tunnels.
 
     @code{.py}
 GrpcServer server(schema, <GrpcServerOptions>{
-    "max_message_size": 4 * 1024 * 1024,        # 4 MiB per request message
-    "max_request_body_size": 8 * 1024 * 1024,   # 8 MiB per request body
+    "max_message_size": 16 * 1024 * 1024,       # 16 MiB per request message
+    "max_message_values": 100000,
+    "max_concurrent_calls": 200,
+    "max_request_memory": 256 * 1024 * 1024,    # 256 MiB for all calls
+    "max_request_time": 30000,                  # 30 seconds for the request of a unary call
 });
     @endcode
 
-    The client limits the response data it holds in memory for a call with two
-    @ref Qore::Grpc::GrpcChannelOptions "GrpcChannelOptions", which the \c grpc:// and \c flight:// connections and
-    the \c GrpcDataProvider and \c ArrowFlightDataProvider constructor options also accept:
+    @section grpclimitsauthorize Authorization before the Request
+
+    With the \c authorize option, the server calls the given code with the path of the method and the metadata of each
+    call before it decodes a message of the call, and the call's queue takes no more than one chunk of the request's
+    data before that.  The data that the client sends after that waits in the HTTP/2 flow-control windows of the stream
+    and the connection; it is not part of \c max_request_memory.  An exception refuses the call.  The code is called for
+    reflection and for unknown methods, too.
+
+    The path is that of the method that is called, as the schema names it, and not the text that the client sent: the
+    server finds a method by the names of the service and the method, whatever package the request names.
+
+    @code{.py}
+GrpcServer server(schema, <GrpcServerOptions>{
+    "authorize": sub (string method, hash<string, string> metadata) {
+        if (!checkToken(metadata.authorization)) {
+            throw "GRPC-UNAUTHENTICATED", "invalid credentials";
+        }
+    },
+});
+    @endcode
+
+    @section grpclimitsclient Client
+
+    By default the client does not limit the size of the data it receives.  It limits the response data it holds in
+    memory for a call with two @ref Qore::Grpc::GrpcChannelOptions "GrpcChannelOptions", which the \c grpc:// and
+    \c flight:// connections and the \c GrpcDataProvider and \c ArrowFlightDataProvider constructor options also
+    accept:
     - \c max_message_size: the maximum size in bytes of one response message, checked against the length declared
       in the message's gRPC frame before the message is buffered
     - \c max_response_body_size: the maximum size in bytes of the response body of a unary call, which is received

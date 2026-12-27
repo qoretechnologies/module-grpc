@@ -4,6 +4,49 @@
 
     @tableofcontents
 
+    @section grpc_v1_0_1 grpc Module Version 1.0.1
+    - <b>\c max_message_size</b>: a server refuses a request message of more than 4 MiB (64 MiB for an
+      @ref Grpc::ArrowFlightServer "ArrowFlightServer") unless this server option allows larger ones; before, there was
+      no limit by default
+    - \c max_message_values, \c max_concurrent_calls and \c max_request_memory: new server options that limit the
+      number of values of a request message (default 1,000,000), the number of calls at the same time (default 1000) and
+      the memory for the requests of all calls (default 1 GiB); see @ref grpclimitsguide
+    - \c max_request_time: a new server option for the time in which the request of a unary or server-streaming call
+      must arrive (default two minutes, and ten for an @ref Grpc::ArrowFlightServer "ArrowFlightServer"); it must also
+      arrive before the deadline of the call.  A server that allows larger messages may need a larger value
+    - @ref Grpc::GrpcServerStream::read() "GrpcServerStream::read()" raises \c GRPC-DEADLINE-EXCEEDED at the deadline
+      of the call; a timeout of a call of less than a millisecond is a deadline, too
+    - a call of the server's reflection service ends after two minutes
+    - \c authorize: a new server option for code that is called for each call before its messages are decoded, also for
+      reflection; see @ref grpclimitsauthorize
+    - a compressed request message fails with \c UNIMPLEMENTED, and a complete request message that cannot be decoded or
+      a unary request with more than one message with \c INVALID_ARGUMENT, in all kinds of calls
+    - <b>TLS options</b>: a secure port verifies the certificates of clients with \c root_certs and
+      \c require_client_auth, and a channel applies \c root_certs, \c client_cert and \c client_key; before, these
+      options had no such effect.  An option that cannot be applied raises \c GRPC-SSL-OPTION-ERROR; see
+      @ref grpctlsoptions (<a href="https://github.com/qoretechnologies/qore/issues/10179">qore#10179</a>)
+    - <b>verification of the server</b>: a channel to an \c https target verifies the certificate and the host name
+      of the server by default, as the TLS verification mode of the process says; before, any certificate was
+      accepted without a verification setting.  \c grpcs:// and \c flights:// connections and their data providers
+      take the TLS client options of the HTTP connection schemes (see @ref grpctlsconnection).
+      CA certificates given with a setting that does not verify the server, or for both a channel and its
+      connection manager, and unknown \c ssl_ options of that manager raise \c GRPC-SSL-OPTION-ERROR.
+      <b>Upgrade note:</b> for a server with a certificate that the system does not trust, give its CA certificate,
+      or turn the verification off explicitly.  Code that is restricted from the file system and was lent a
+      \c flights:// connection can use it only with the URL and the options of its creator, as with the other
+      connections that have options for files
+    - <b>behaviour change</b>: @ref Grpc::GrpcServerStream::read() "GrpcServerStream::read()",
+      @ref Grpc::GrpcClientStream::read() "GrpcClientStream::read()", and the module's stream readers now return an
+      empty hash (`{}`) for a protobuf message without fields (such as `google.protobuf.Empty`) or with all fields in
+      unset `oneof` groups, instead of skipping it; because `{}` is false in Qore, callers using the old truthiness
+      loop `while (*hash<auto> msg = stream.read())` will stop at the first empty message and must use
+      `while (exists (*hash<auto> msg = stream.read()))` instead
+      (<a href="https://github.com/qoretechnologies/qore/issues/10088">qore#10088</a>)
+    - Arrow Flight clients and servers and Salesforce Pub/Sub clients each have a protocol schema of their own, so they
+      no longer depend on the sandbox of the code that used the module first; the Pub/Sub definition is part of the
+      module and no longer read from a file
+      (<a href="https://github.com/qoretechnologies/qore/issues/10220">qore#10220</a>)
+
     @section grpc_v1_0 grpc Module Version 1.0
     - initial release
     - a connection that a host lends to restricted code creates its data provider, channels and pings from the members

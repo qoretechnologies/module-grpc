@@ -25,13 +25,14 @@
 %modern
 
 %requires protobuf
-%requires grpc
+%requires grpc >= 1.0.1
 %requires AsyncSocketIo
-%requires HttpServerAsyncIo
-%requires(reexport) GrpcUtil
+# earlier versions may not call prepareHttpRequest(), which counts the calls
+%requires HttpServerAsyncIo >= 1.1
+%requires(reexport) GrpcUtil >= 1.3
 
 module GrpcServerUtil {
-    version = "1.1";
+    version = "1.3";
     desc = "Qore gRPC server module";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-grpc";
@@ -118,7 +119,7 @@ server.registerHandler("Items", "ListItems",
     @code{.py}
 server.registerHandler("Chat", "Send",
     sub(GrpcServerStream stream, hash<string, string> metadata) {
-        while (*hash<auto> msg = stream.read(30s)) {
+        while (exists (*hash<auto> msg = stream.read(30s))) {
             # Process each message and respond immediately
             stream.write({"text": "Echo: " + msg.text});
         }
@@ -134,7 +135,7 @@ server.registerHandler("Chat", "Send",
 server.registerHandler("Upload", "Send",
     hash<auto> sub(GrpcServerStream stream, hash<string, string> metadata) {
         int count = 0;
-        while (*hash<auto> msg = stream.read()) {
+        while (exists (*hash<auto> msg = stream.read())) {
             ++count;
         }
         return {"total": count};
@@ -152,9 +153,15 @@ int port = server.addSecurePort("localhost:0", <GrpcSslOptions>{
 });
 server.start();
 
-# Client connects via HTTPS
-GrpcChannel channel("https://localhost:" + port);
+# Client connects via HTTPS; the server's certificate must be issued by the given CA
+GrpcChannel channel("https://localhost:" + port, <GrpcChannelOptions>{
+    "ssl": <GrpcSslOptions>{
+        "root_certs": ReadOnlyFile::readTextFile("ca.crt"),
+    },
+});
     @endcode
+
+    Clients can be required to present a certificate; see @ref grpctlsmutual.
 
     @anchor grpcserverutilrelnotes
 
@@ -162,6 +169,33 @@ GrpcChannel channel("https://localhost:" + port);
 */
 
 /** @page grpcserverutilreleasenotes GrpcServerUtil Release Notes
+
+    @section grpcserverutil_v1_3 GrpcServerUtil Module Version 1.3
+    - <b>behaviour change</b>: @ref Grpc::GrpcServerStream::read() "GrpcServerStream::read()" now returns an empty hash
+      (`{}`) for a protobuf message without fields (such as `google.protobuf.Empty`) or with all fields in unset
+      `oneof` groups, instead of skipping it; because `{}` is false in Qore, server handlers using the old loop
+      `while (*hash<auto> msg = stream.read())` will stop at the first empty message and must use
+      `while (exists (*hash<auto> msg = stream.read()))` instead
+      (<a href="https://github.com/qoretechnologies/qore/issues/10088">qore#10088</a>)
+    - a secure port verifies the certificates of clients: \c root_certs gives the root CA certificates in which their
+      chains must end, and \c require_client_auth refuses a client without one; before, both options had no effect
+    - a TLS option that a secure port cannot apply, and a missing \c server_cert or \c server_key or one that is not
+      valid, raises \c GRPC-SSL-OPTION-ERROR when the port is added (see @ref grpctlsoptions)
+    - listeners with the same port and different addresses have their own TLS configuration
+
+    @section grpcserverutil_v1_2 GrpcServerUtil Module Version 1.2
+    - <b>\c max_message_size</b>: request messages are limited to 4 MiB by default (64 MiB for an
+      @ref Grpc::ArrowFlightServer "ArrowFlightServer")
+    - request messages are also limited in their number of values and nesting, and calls in their number and in the
+      memory of their requests; the server options \c max_message_values, \c max_concurrent_calls and
+      \c max_request_memory set the limits
+    - the request of a unary or server-streaming call must arrive before the deadline of the call and in the time of
+      the \c max_request_time server option (default two minutes); a request that stops arriving fails with
+      \c DEADLINE_EXCEEDED instead of \c INTERNAL
+    - @ref Grpc::GrpcServerStream::read() "GrpcServerStream::read()" raises \c GRPC-DEADLINE-EXCEEDED at the deadline
+      of the call; before, it returned @ref nothing at the end of its own timeout
+    - the \c authorize server option authorizes calls before their messages are decoded
+    - request messages that are compressed or not valid fail with \c UNIMPLEMENTED and \c INVALID_ARGUMENT
 
     @section grpcserverutil_v1_1 GrpcServerUtil Module Version 1.1
     - @ref grpcserverutil_handler_errors "Handler exceptions" now map all gRPC error names to their corresponding

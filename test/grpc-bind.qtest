@@ -110,7 +110,11 @@ public class GrpcBindTest inherits QUnit::Test {
     }
 
     private checkCall(string url, ProtobufSchema schema) {
-        GrpcChannel channel(url);
+        *hash<GrpcChannelOptions> opts;
+        if (GrpcChannel::hasTls(url)) {
+            opts = <GrpcChannelOptions>{"ssl": <GrpcSslOptions>{"root_certs": CertPem}};
+        }
+        GrpcChannel channel(url, opts);
         on_exit channel.shutdown();
         GrpcClient client(channel, schema, "TestService");
         hash<GrpcCallResult> result = client.call("UnaryCall", {"name": "again", "id": 1});

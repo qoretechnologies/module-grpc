@@ -1,0 +1,63 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%requires qore >= 3.0
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%requires QUnit
+%exec-class SchemaFirstUseTest
+
+#! The protocol schemas of the modules do not depend on who uses them first (qoretechnologies/qore#10220)
+/** Two sandboxes of different isolation domains and the host use the schemas in different orders: directly, and in a
+    trusted build (as a host's shared services are made) that the sandboxed code calls.  The first use of a process
+    counts, so each order runs in a child process of its own (schema-first-use.q).
+*/
+class SchemaFirstUseTest inherits QUnit::Test {
+    private {
+        #! Orders: h = the host; a, b = the code of a sandbox; ta, tb = a trusted build that this code calls and
+        #! that runs the host's code; oa, ob = the same, but the build runs the code of the sandbox itself
+        const Orders = (
+            ("a", "tb", "h", "b", "ta"),
+            ("a", "h", "tb"),
+            ("ta", "tb", "h"),
+            ("tb", "a", "ta"),
+            ("h", "a", "tb"),
+            ("a", "b", "ob"),
+            ("a", "ob", "tb"),
+            ("oa", "ob", "b", "h"),
+        );
+
+        #! The number of methods of the service, for the Pub/Sub API with the value of the replay preset CUSTOM added
+        const Values = {
+            "flight": 10,
+            "server": 10,
+            "pubsub": 8,
+        };
+    }
+
+    constructor() : Test("SchemaFirstUseTest", "1.0", \ARGV) {
+        foreach string mod in (keys Values) {
+            foreach list<string> order in (Orders) {
+                # the execution modes don't change what a first use is: two orders are run in each of them
+                addTestCase(sprintf("%s: %s", mod, order.join(", ")), \testOrder(), (mod, order, $# < 2));
+            }
+        }
+        set_return_value(main());
+    }
+
+    #! Every use in the given order works
+    /** @param all_modes run the order in every execution mode, not only in ir mode
+    */
+    testOrder(string mod, list<string> order, bool all_modes) {
+        foreach string mode in (all_modes ? ("ir", "ast", "jit", "tiered") : "ir") {
+            string cmd = (map sprintf("'%s'", $1), (QORE_ARGV[0], "-b", "--enable-debug", "--exec-mode=" + mode,
+                get_script_dir() + "schema-first-use.q", mod) + order).join(" ");
+            string out = backquote(cmd + " 2>&1");
+            assertEq((map sprintf("<%s: %d>", $1, Values{mod}), order), (map $1, out.split("\n"), $1 =~ /^</),
+                mode + ": " + out);
+        }
+    }
+}
