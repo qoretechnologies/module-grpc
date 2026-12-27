@@ -54,19 +54,21 @@ class RpmLayout(unittest.TestCase):
             self.assertFalse((staged(OPTIONS.license_dir) / 'qore-grpc-module-doc').exists())
             return
         directory = staged(OPTIONS.doc_dir) / 'qore-grpc-module-doc/examples'
-        sources = list((SOURCE / 'test').glob('*.qtest')) + list((SOURCE / 'test').glob('*.proto'))
+        sources = []
+        for pattern in ('*.qtest', '*.q', '*.proto', 'certs/**/*'):
+            found = [p for p in (SOURCE / 'test').glob(pattern) if p.is_file()]
+            self.assertTrue(found, pattern)
+            sources += found
         sources += [SOURCE / 'test' / name for name in
-                    ('certs/server.crt', 'certs/server.key', 'interop/interop_server.py',
-                     'pyarrow_flight_client.py', 'pyarrow_flight_server.py')]
-        self.assertEqual(len(sources), 20)
+                    ('interop/interop_server.py', 'pyarrow_flight_client.py', 'pyarrow_flight_server.py')]
         self.assertEqual({p.relative_to(SOURCE / 'test') for p in sources},
                          {p.relative_to(directory) for p in directory.rglob('*') if p.is_file()})
         for source in sources:
             target = directory / source.relative_to(SOURCE / 'test')
             original = source.read_bytes()
             expected = original
-            if source.suffix in ('.qtest', '.py'):
-                interpreter = b'qore' if source.suffix == '.qtest' else b'python3'
+            if source.suffix in ('.qtest', '.q', '.py'):
+                interpreter = b'python3' if source.suffix == '.py' else b'qore'
                 prefix = b'#!/usr/bin/env ' + interpreter + b'\n'
                 self.assertTrue(original.startswith(prefix), source)
                 expected = b'#!/usr/bin/' + interpreter + b'\n' + original[len(prefix):]
