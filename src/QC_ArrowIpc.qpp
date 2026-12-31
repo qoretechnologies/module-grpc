@@ -104,7 +104,7 @@ static ArrowSchema ArrowIpc::readSchema(binary ipc_data) [flags=NAMED_ARGS] {
     @param data_body the IPC message body (raw column buffer data)
     @return an ArrowRecordBatch object
 
-    @throw ARROW-IPC-ERROR if the IPC data cannot be deserialized or does not match the schema
+    @throw ARROW-IPC-ERROR if the IPC data cannot be deserialized, does not match the schema or has invalid values
 
     Equivalent to calling \c new \c ArrowRecordBatch(schema, data_header, data_body).
 

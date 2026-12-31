@@ -49,6 +49,7 @@
 #include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -156,6 +157,19 @@ static std::shared_ptr<arrow::DataType> makeFixedSizeBinaryType(int32_t size, Ex
         return nullptr;
     }
     return std::move(result).ValueUnsafe();
+}
+
+//! Gets the seconds of a time of day; returns false with an exception if the date is not within one day
+/** Only a relative date can have a time that is negative or longer than one day.
+*/
+static bool getSecondsOfDay(const qore_tm& info, const char* column, size_t row, int64_t& secs, ExceptionSink* xsink) {
+    secs = static_cast<int64_t>(info.hour) * 3600 + static_cast<int64_t>(info.minute) * 60 + info.second;
+    if (secs < 0 || secs >= 86400 || info.us < 0 || info.us >= 1000000) {
+        xsink->raiseException("ARROW-TYPE-ERROR", "a value in row %zu of column '%s' is not a time of day", row,
+            column);
+        return false;
+    }
+    return true;
 }
 
 //! Splits a type string into its name and its parameters
@@ -277,9 +291,73 @@ static bool appendNull(arrow::ArrayBuilder* builder, const arrow::DataType& type
     return true;
 }
 
-//! Converts a value to a decimal value with the scale of the column
+//! Checks the fields of a schema that was read from IPC data
+/** The types get the same limits as types made from field definitions.
+
+    @return true if OK, false with an exception
+*/
+static bool checkSchemaFields(const arrow::Schema& schema, int max_depth, ExceptionSink* xsink) {
+    // a list instead of recursive calls, as the depth is what is checked
+    std::vector<std::pair<const arrow::DataType*, int>> todo;
+    for (const auto& field : schema.fields()) {
+        todo.emplace_back(field->type().get(), 1);
+    }
+    size_t count = 0;
+    while (!todo.empty()) {
+        if (++count % 100 == 0 && qore_check_cancel(xsink, "checking Arrow schema fields")) {
+            return false;
+        }
+        auto [type, depth] = todo.back();
+        todo.pop_back();
+        if (depth > max_depth) {
+            xsink->raiseException("ARROW-IPC-ERROR", "the fields of the schema are nested deeper than the maximum of "
+                "%d levels", max_depth);
+            return false;
+        }
+        bool ok = true;
+        switch (type->id()) {
+            case arrow::Type::DECIMAL128:
+            case arrow::Type::DECIMAL256: {
+                const auto& dec_type = static_cast<const arrow::DecimalType&>(*type);
+                int32_t max = type->id() == arrow::Type::DECIMAL128 ? 38 : 76;
+                ok = dec_type.precision() >= 1 && dec_type.precision() <= max && dec_type.scale() >= -max
+                    && dec_type.scale() <= max;
+                break;
+            }
+            case arrow::Type::FIXED_SIZE_BINARY: {
+                int32_t size = static_cast<const arrow::FixedSizeBinaryType&>(*type).byte_width();
+                ok = size >= 0 && size <= max_fixed_size_binary;
+                break;
+            }
+            case arrow::Type::FIXED_SIZE_LIST:
+                ok = static_cast<const arrow::FixedSizeListType&>(*type).list_size() >= 0;
+                break;
+            case arrow::Type::DICTIONARY:
+                todo.emplace_back(static_cast<const arrow::DictionaryType&>(*type).value_type().get(), depth + 1);
+                break;
+            case arrow::Type::EXTENSION:
+                todo.emplace_back(static_cast<const arrow::ExtensionType&>(*type).storage_type().get(), depth + 1);
+                break;
+            default:
+                break;
+        }
+        if (!ok) {
+            xsink->raiseException("ARROW-IPC-ERROR", "the schema has a column type with invalid parameters");
+            return false;
+        }
+        for (const auto& child : type->fields()) {
+            todo.emplace_back(child->type().get(), depth + 1);
+        }
+    }
+    return true;
+}
+
+//! Converts a value to a decimal value with the scale and the precision of the column
 template<typename T>
-static bool getDecimalValue(const QoreValue val, const char* name, int32_t scale, T& dec_val, ExceptionSink* xsink) {
+static bool getDecimalValue(const QoreValue val, const char* name, const arrow::DataType& type, T& dec_val,
+        ExceptionSink* xsink) {
+    int32_t precision = static_cast<const arrow::DecimalType&>(type).precision();
+    int32_t scale = static_cast<const arrow::DecimalType&>(type).scale();
     QoreStringValueHelper str(val);
     int32_t out_precision, out_scale;
     auto parse_status = T::FromString(std::string(str->c_str()), &dec_val, &out_precision, &out_scale);
@@ -289,7 +367,7 @@ static bool getDecimalValue(const QoreValue val, const char* name, int32_t scale
         return false;
     }
     // zero is the same with any scale
-    if (out_scale == scale || dec_val == T(0)) {
+    if (dec_val == T(0)) {
         return true;
     }
     // Rescale() can only be used with a difference that is not greater than the maximum scale
@@ -299,13 +377,20 @@ static bool getDecimalValue(const QoreValue val, const char* name, int32_t scale
             "failed to rescale %s value '%s' from scale %d to %d", name, str->c_str(), out_scale, scale);
         return false;
     }
-    auto rescale_result = dec_val.Rescale(out_scale, scale);
-    if (!rescale_result.ok()) {
+    if (diff) {
+        auto rescale_result = dec_val.Rescale(out_scale, scale);
+        if (!rescale_result.ok()) {
+            xsink->raiseException("ARROW-TYPE-ERROR",
+                "failed to rescale %s value: %s", name, rescale_result.status().ToString().c_str());
+            return false;
+        }
+        dec_val = std::move(rescale_result).ValueUnsafe();
+    }
+    if (!dec_val.FitsInPrecision(precision)) {
         xsink->raiseException("ARROW-TYPE-ERROR",
-            "failed to rescale %s value: %s", name, rescale_result.status().ToString().c_str());
+            "%s value '%s' has more digits than the precision %d of its column", name, str->c_str(), precision);
         return false;
     }
-    dec_val = std::move(rescale_result).ValueUnsafe();
     return true;
 }
 
@@ -1385,13 +1470,19 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             break;
 
         case arrow::Type::STRING: {
-            QoreStringValueHelper str(val);
+            QoreStringValueHelper str(val, QCS_UTF8, xsink);
+            if (*xsink) {
+                return false;
+            }
             status = static_cast<arrow::StringBuilder*>(builder)->Append(
                 str->c_str(), str->size());
             break;
         }
         case arrow::Type::LARGE_STRING: {
-            QoreStringValueHelper str(val);
+            QoreStringValueHelper str(val, QCS_UTF8, xsink);
+            if (*xsink) {
+                return false;
+            }
             status = static_cast<arrow::LargeStringBuilder*>(builder)->Append(
                 str->c_str(), str->size());
             break;
@@ -1529,12 +1620,15 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 // extract time-of-day
                 qore_tm info;
                 dt->getInfo(info);
-                int32_t secs_of_day = info.hour * 3600 + info.minute * 60 + info.second;
+                int64_t secs_of_day;
+                if (!getSecondsOfDay(info, column, row, secs_of_day, xsink)) {
+                    return false;
+                }
                 int32_t tv;
                 if (time_type->unit() == arrow::TimeUnit::SECOND) {
-                    tv = secs_of_day;
+                    tv = static_cast<int32_t>(secs_of_day);
                 } else {
-                    tv = secs_of_day * 1000 + info.us / 1000;
+                    tv = static_cast<int32_t>(secs_of_day * 1000 + info.us / 1000);
                 }
                 status = static_cast<arrow::Time32Builder*>(builder)->Append(tv);
             } else {
@@ -1551,7 +1645,10 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 auto time_type = std::static_pointer_cast<arrow::Time64Type>(type);
                 qore_tm info;
                 dt->getInfo(info);
-                int64_t secs_of_day = info.hour * 3600 + info.minute * 60 + info.second;
+                int64_t secs_of_day;
+                if (!getSecondsOfDay(info, column, row, secs_of_day, xsink)) {
+                    return false;
+                }
                 int64_t tv;
                 if (time_type->unit() == arrow::TimeUnit::MICRO) {
                     tv = secs_of_day * 1000000 + info.us;
@@ -1598,8 +1695,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
 
         case arrow::Type::DECIMAL128: {
             arrow::Decimal128 dec_val;
-            if (!getDecimalValue(val, "decimal128", static_cast<const arrow::DecimalType&>(*type).scale(), dec_val,
-                    xsink)) {
+            if (!getDecimalValue(val, "decimal128", *type, dec_val, xsink)) {
                 return false;
             }
             status = static_cast<arrow::Decimal128Builder*>(builder)->Append(dec_val);
@@ -1607,8 +1703,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
         }
         case arrow::Type::DECIMAL256: {
             arrow::Decimal256 dec_val;
-            if (!getDecimalValue(val, "decimal256", static_cast<const arrow::DecimalType&>(*type).scale(), dec_val,
-                    xsink)) {
+            if (!getDecimalValue(val, "decimal256", *type, dec_val, xsink)) {
                 return false;
             }
             status = static_cast<arrow::Decimal256Builder*>(builder)->Append(dec_val);
@@ -2709,8 +2804,16 @@ std::shared_ptr<arrow::RecordBatch> QoreArrowHelper::ipcToRecordBatch(
             "failed to read record batch from IPC: %s", batch_result.status().ToString().c_str());
         return nullptr;
     }
+    auto batch = std::move(batch_result).ValueUnsafe();
 
-    return std::move(batch_result).ValueUnsafe();
+    // reading checks only the message; the offsets and values in the buffers must be checked before they are used
+    auto status = batch->ValidateFull();
+    if (!status.ok()) {
+        xsink->raiseException("ARROW-IPC-ERROR",
+            "invalid data in record batch from IPC: %s", status.ToString().c_str());
+        return nullptr;
+    }
+    return batch;
 }
 
 BinaryNode* QoreArrowHelper::serializeSchema(
@@ -2746,7 +2849,8 @@ std::shared_ptr<arrow::Schema> QoreArrowHelper::deserializeSchema(
         return nullptr;
     }
 
-    return std::move(result).ValueUnsafe();
+    auto schema = std::move(result).ValueUnsafe();
+    return checkSchemaFields(*schema, max_field_depth, xsink) ? schema : nullptr;
 }
 
 BinaryNode* QoreArrowHelper::serializeSchemaPayload(
@@ -2796,5 +2900,6 @@ std::shared_ptr<arrow::Schema> QoreArrowHelper::deserializeSchemaPayload(
         return nullptr;
     }
 
-    return std::move(result).ValueUnsafe();
+    auto schema = std::move(result).ValueUnsafe();
+    return checkSchemaFields(*schema, max_field_depth, xsink) ? schema : nullptr;
 }

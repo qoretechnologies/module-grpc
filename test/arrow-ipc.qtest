@@ -110,6 +110,9 @@ public class ArrowIpcTest inherits QUnit::Test {
         addTestCase("limits of column types", \testTypeLimits());
         addTestCase("scales of decimal values", \testDecimalScales());
         addTestCase("size of null values", \testNullValueSize());
+        addTestCase("round trip of each column type", \testTypeRoundTrip());
+        addTestCase("binary data that is not IPC data", \testOtherBinaryData());
+        addTestCase("values within the limits of their column", \testValueLimits());
         addTestCase("kinds of field definitions", \testFieldDefinitionKinds());
         addTestCase("depth of field definitions", \testFieldDefinitionDepth());
         addTestCase("kinds of columns", \testColumnKinds());
@@ -1412,6 +1415,91 @@ public class ArrowIpcTest inherits QUnit::Test {
         });
     }
 
+    testTypeRoundTrip() {
+        hash<auto> item = {"name": "item", "type": "int32"};
+        hash<auto> key = {"name": "key", "type": "utf8"};
+        date d = 2026-01-02T03:04:05.123456Z;
+        checkTypeRoundTrip("bool", (True, NOTHING, False));
+        checkTypeRoundTrip("int8", (-128, NOTHING, 127));
+        checkTypeRoundTrip("int16", (-32768, NOTHING, 32767));
+        checkTypeRoundTrip("int32", (-2147483648, NOTHING, 2147483647));
+        checkTypeRoundTrip("int64", (-1, NOTHING, 9223372036854775807));
+        checkTypeRoundTrip("uint8", (0, NOTHING, 255));
+        checkTypeRoundTrip("uint16", (0, NOTHING, 65535));
+        checkTypeRoundTrip("uint32", (0, NOTHING, 4294967295));
+        checkTypeRoundTrip("uint64", (0, NOTHING, 18446744073709551615n));
+        checkTypeRoundTrip("float16", (1.5, NOTHING, -0.25));
+        checkTypeRoundTrip("float32", (1.5, NOTHING, -0.25));
+        checkTypeRoundTrip("float64", (1.5, NOTHING, 0.1));
+        checkTypeRoundTrip("utf8", ("", NOTHING, "gr\u00fcn"));
+        checkTypeRoundTrip("large_utf8", ("a longer string", NOTHING, "b"));
+        checkTypeRoundTrip("binary", (<00>, NOTHING, <0102030405060708>));
+        checkTypeRoundTrip("large_binary", (<00>, NOTHING, <0102030405060708>));
+        checkTypeRoundTrip("fixed_size_binary[2]", (<0001>, NOTHING, <ff00>));
+        checkTypeRoundTrip("date32", (d, NOTHING, d));
+        checkTypeRoundTrip("date64", (d, NOTHING, d));
+        checkTypeRoundTrip("timestamp[s]", (d, NOTHING, d));
+        checkTypeRoundTrip("timestamp[ms]", (d, NOTHING, d));
+        checkTypeRoundTrip("timestamp[us, tz=UTC]", (d, NOTHING, 1960-01-01T00:00:00.5Z));
+        checkTypeRoundTrip("timestamp[ns]", (d, NOTHING, d));
+        checkTypeRoundTrip("time32[s]", (d, NOTHING, d));
+        checkTypeRoundTrip("time32[ms]", (d, NOTHING, d));
+        checkTypeRoundTrip("time64[us]", (d, NOTHING, d));
+        checkTypeRoundTrip("time64[ns]", (d, NOTHING, d));
+        checkTypeRoundTrip("duration[s]", (5s, NOTHING, 90m));
+        checkTypeRoundTrip("duration[us]", (250ms, NOTHING, 5s));
+        checkTypeRoundTrip("decimal128(10, 2)", (12.5n, NOTHING, -99999999.99n));
+        checkTypeRoundTrip("decimal256(60, 4)", (12.5n, NOTHING, 0n));
+        checkTypeRoundTrip("null", (NOTHING, NOTHING, NOTHING));
+        checkTypeRoundTrip("struct", ({"item": 1, "key": "a"}, NOTHING, {"item": 2, "key": "b"}), (item, key));
+        checkTypeRoundTrip("list", ((1, 2), NOTHING, (3,)), (item,));
+        checkTypeRoundTrip("large_list", ((1, 2), NOTHING, (3,)), (item,));
+        checkTypeRoundTrip("fixed_size_list[2]", ((1, 2), NOTHING, (3, 4)), (item,));
+        checkTypeRoundTrip("map", ({"a": 1, "b": 2}, NOTHING, {"c": 3}), (key, item));
+    }
+
+    testOtherBinaryData() {
+        ArrowSchema schema(createSimpleFields());
+        foreach binary data in ((binary(), binary("this text is not Arrow IPC data"))) {
+            assertThrows("ARROW-IPC-ERROR", sub () { ArrowSchema bad(data); });
+            assertThrows("ARROW-IPC-ERROR", sub () { ArrowIpc::readSchema(data); });
+            assertThrows("ARROW-IPC-ERROR", sub () { ArrowIpc::readSchemaPayload(data); });
+            assertThrows("ARROW-IPC-ERROR", sub () { ArrowRecordBatch bad(schema, data, binary()); });
+            assertThrows("ARROW-IPC-ERROR", sub () { ArrowIpc::readRecordBatch(schema, data, binary()); });
+        }
+    }
+
+    testValueLimits() {
+        # Arrow strings are always in UTF-8
+        foreach string type in ("utf8", "large_utf8") {
+            ArrowSchema schema(({"name": "c", "type": type},));
+            string str = convert_encoding("gr\u00fcn", "ISO-8859-1");
+            checkRoundTrip(schema, {"c": (str,)}, type);
+            ArrowRecordBatch batch(schema, {"c": (str,)});
+            assertEq("gr\u00fcn", batch.column("c")[0], type);
+        }
+
+        # more digits than the precision
+        foreach string type in ("decimal128(5, 2)", "decimal256(5, 2)") {
+            ArrowSchema schema(({"name": "c", "type": type},));
+            ArrowRecordBatch batch(schema, {"c": (999.99n, -999.99n)});
+            assertEq((999.99n, -999.99n), batch.column("c"), type);
+            assertThrows("ARROW-TYPE-ERROR", "more digits than the precision 5", sub () {
+                ArrowRecordBatch bad(schema, {"c": (1000,)});
+            }, NOTHING, type);
+        }
+
+        # a duration that is not a time of day
+        foreach string type in ("time32[s]", "time64[us]") {
+            ArrowSchema schema(({"name": "c", "type": type},));
+            foreach date value in ((25h, -1s)) {
+                assertThrows("ARROW-TYPE-ERROR", "row 0 of column 'c' is not a time of day", sub () {
+                    ArrowRecordBatch bad(schema, {"c": (value,)});
+                }, NOTHING, type);
+            }
+        }
+    }
+
     testFieldDefinitionKinds() {
         assertThrows("ARROW-SCHEMA-ERROR", "field definition 1 must be a hash", sub () {
             ArrowSchema schema(({"name": "a", "type": "int32"}, "a longer string"));
@@ -1517,6 +1605,31 @@ public class ArrowIpcTest inherits QUnit::Test {
     }
 
     # --- Helpers ---
+
+    # Checks a column type with values and without rows
+    private checkTypeRoundTrip(string type, auto values, *list<auto> children) {
+        ArrowSchema schema(({"name": "c", "type": type, "children": children},));
+        checkRoundTrip(schema, {"c": values}, type);
+        checkRoundTrip(schema, {"c": ()}, type + " without rows");
+    }
+
+    # Writes a batch and its schema as IPC data and compares what each way to read them returns
+    private checkRoundTrip(ArrowSchema schema, hash<auto> columns, string name) {
+        ArrowRecordBatch batch(schema, columns);
+        hash<auto> expected = batch.toColumns();
+        binary schema_data = ArrowIpc::writeSchema(schema);
+        ArrowSchema schema1(schema_data);
+        ArrowSchema schema2 = ArrowIpc::readSchema(schema_data);
+        ArrowSchema schema3 = ArrowIpc::readSchemaPayload(ArrowIpc::writeSchemaPayload(schema));
+        foreach ArrowSchema other in ((schema1, schema2, schema3)) {
+            assertEq(schema.info().fields[0].type, other.info().fields[0].type, name);
+        }
+        hash<auto> ipc = batch.toIpc();
+        ArrowRecordBatch batch1(schema1, ipc.data_header, ipc.data_body);
+        ArrowRecordBatch batch2 = ArrowIpc::readRecordBatch(schema3, ipc.data_header, ipc.data_body);
+        assertEq(expected, batch1.toColumns(), name);
+        assertEq(expected, batch2.toColumns(), name);
+    }
 
     # Checks the exception for a type string
     private checkTypeError(string type, string expected) {

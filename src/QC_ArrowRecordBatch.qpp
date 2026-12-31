@@ -89,7 +89,7 @@ qclass ArrowRecordBatch [arg=QoreArrowRecordBatchHolder* holder; ns=Qore::Grpc];
     @param data_header the IPC message header (flatbuffer metadata describing column layout)
     @param data_body the IPC message body (raw column buffer data)
 
-    @throw ARROW-IPC-ERROR if the IPC data cannot be deserialized or does not match the schema
+    @throw ARROW-IPC-ERROR if the IPC data cannot be deserialized, does not match the schema or has invalid values
 
     @par Example:
     @code{.py}
