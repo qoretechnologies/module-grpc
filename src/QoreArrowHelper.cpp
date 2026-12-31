@@ -1328,7 +1328,7 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
                     us = (val % 1000000000) / 1000;
                     break;
             }
-            return DateTimeNode::makeRelative(0, 0, 0, 0, 0, secs, us);
+            return DateTimeNode::makeRelativeFromSeconds(secs, us, xsink);
         }
 
         case arrow::Type::DECIMAL128: {
@@ -1832,21 +1832,20 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             }
             if (dt) {
                 auto dur_type = std::static_pointer_cast<arrow::DurationType>(type);
-                int64_t secs = dt->getRelativeSeconds();
-                int64_t us = dt->getRelativeMicroseconds();
+                // each of these functions returns the whole duration in its unit
                 int64_t dv = 0;
                 switch (dur_type->unit()) {
                     case arrow::TimeUnit::SECOND:
-                        dv = secs;
+                        dv = dt->getRelativeSeconds();
                         break;
                     case arrow::TimeUnit::MILLI:
-                        dv = secs * 1000 + us / 1000;
+                        dv = dt->getRelativeMilliseconds();
                         break;
                     case arrow::TimeUnit::MICRO:
-                        dv = secs * 1000000 + us;
+                        dv = dt->getRelativeMicroseconds();
                         break;
                     case arrow::TimeUnit::NANO:
-                        dv = secs * 1000000000 + us * 1000;
+                        dv = dt->getRelativeMicroseconds() * 1000;
                         break;
                 }
                 status = static_cast<arrow::DurationBuilder*>(builder)->Append(dv);

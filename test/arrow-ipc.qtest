@@ -98,6 +98,7 @@ public class ArrowIpcTest inherits QUnit::Test {
         addTestCase("time types", \testTimeTypes());
         addTestCase("duration types", \testDurationTypes());
         addTestCase("additional duration types", \testAdditionalDurationTypes());
+        addTestCase("values of durations", \testDurationValues());
         addTestCase("additional timestamp types", \testAdditionalTimestampTypes());
         addTestCase("additional time types", \testAdditionalTimeTypes());
         addTestCase("large string and binary", \testLargeStringBinaryTypes());
@@ -749,6 +750,34 @@ public class ArrowIpcTest inherits QUnit::Test {
         auto info = batch.schema().info();
         assertEq("duration[ms]", info.fields[0].type);
         assertEq("duration[ns]", info.fields[1].type);
+    }
+
+    testDurationValues() {
+        # the durations and their length in microseconds
+        list<date> values = (90s, 2h, -90s, 0s, 876000h);
+        list<int> expected = (90000000, 7200000000, -90000000, 0, 3153600000000000);
+        foreach string unit in ("s", "ms", "us", "ns") {
+            string type = "duration[" + unit + "]";
+            assertEq(expected, getStoredDurations(type, values), type);
+        }
+
+        # parts of a second that the unit can hold
+        assertEq((1250000, -250000), getStoredDurations("duration[ms]", (1250ms, -250ms)), "duration[ms]");
+        assertEq((1250001, -1), getStoredDurations("duration[us]", (1250001us, -1us)), "duration[us]");
+        assertEq((1250001, -1), getStoredDurations("duration[ns]", (1250001us, -1us)), "duration[ns]");
+        # and parts that it cannot hold
+        assertEq((1000000, -1000000), getStoredDurations("duration[s]", (1250ms, -1250ms)), "duration[s]");
+    }
+
+    #! Returns the microseconds of the given durations after they were stored in a column of the given type
+    private list<int> getStoredDurations(string type, list<date> values) {
+        ArrowSchema schema(({"name": "c", "type": type},));
+        ArrowRecordBatch batch(schema, {"c": values});
+        list<int> rv = ();
+        foreach auto value in (batch.toColumns().c) {
+            rv += get_duration_microseconds(value);
+        }
+        return rv;
     }
 
     testAdditionalTimestampTypes() {
