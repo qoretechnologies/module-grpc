@@ -72,6 +72,23 @@
     |\c "large_list"|One child named \c "item"|\c list
     |\c "map"|Two children: \c "key" and \c "value"|\c hash
 
+    @section grpcarrowvalues Values of Columns
+
+    The values given for a column are converted to the Arrow type of the column; \c NOTHING and \c NULL are stored as
+    null in a column of any type.  The values of nested types follow the same rules:
+
+    |!Arrow Type|!Values
+    |boolean, integer, floating-point and string types|any value; it is converted as in %Qore
+    |decimal types|any value whose string form is a decimal number, such as a \c number, an \c int or \c "12.50"
+    |binary types|\c binary; \c bool, \c int, \c float and \c char values are stored as null
+    |date, time, timestamp and duration types|\c date; \c bool, \c int, \c float and \c char values are stored as null
+    |\c "struct", \c "map"|\c hash
+    |\c "list", \c "large_list", \c "fixed_size_list[N]"|\c list
+    |\c "null"|any value; it is stored as null
+
+    A value of another type raises an \c ARROW-TYPE-ERROR exception that gives the column, the row (the first row is
+    0), the type expected and the type found.  Strings are not converted to dates or binary values.
+
     @section grpcarrowworkflow Arrow Flight Workflow
 
     A typical Arrow Flight data exchange follows this pattern:
@@ -137,6 +154,6 @@ for (hash<auto> trade in trades) {
     |\c ARROW-IPC-ERROR|IPC deserialization failed (corrupt or invalid binary data)
     |\c ARROW-SCHEMA-ERROR|Schema definition invalid, or column data does not match the schema
     |\c ARROW-BUILD-ERROR|Data cannot be converted to the declared Arrow type
-    |\c ARROW-TYPE-ERROR|Unknown or unsupported Arrow type string
+    |\c ARROW-TYPE-ERROR|Unknown or unsupported Arrow type string, or a value of a type that its column cannot take
     |\c ARROW-COLUMN-ERROR|Column name not found or index out of range
 */

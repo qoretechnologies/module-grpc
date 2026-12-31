@@ -29,6 +29,10 @@
 
 #include <qore/Qore.h>
 
+#ifndef _QORE_HAS_CHECKED_VALUE_HOLDER
+#error this module requires Qore 3.0 or later with QoreCheckedValueHolder
+#endif
+
 #include <arrow/api.h>
 #include <arrow/ipc/api.h>
 
@@ -53,12 +57,13 @@ public:
     //! Build an Arrow Array from a Qore list
     /** @param type the Arrow data type
         @param list the Qore list of values
+        @param column the name of the column for exceptions
         @param xsink exception sink
         @return a new Arrow Array, or nullptr on error
     */
     DLLLOCAL static std::shared_ptr<arrow::Array> listToArray(
         const std::shared_ptr<arrow::DataType>& type,
-        const QoreListNode* list, ExceptionSink* xsink);
+        const QoreListNode* list, const char* column, ExceptionSink* xsink);
 
     //! Convert an Arrow Schema to a Qore hash (ArrowSchemaInfo)
     /** @param schema the Arrow schema
@@ -195,14 +200,25 @@ private:
     DLLLOCAL static QoreValue scalarToQore(const std::shared_ptr<arrow::Array>& array,
         int64_t index, ExceptionSink* xsink);
 
+    //! The maximum depth of nested fields in a schema made from field definitions
+    static constexpr int max_field_depth = 128;
+
     //! Append a Qore value to an Arrow ArrayBuilder
+    /** @a column and @a row give the position of the value for exceptions
+    */
     DLLLOCAL static bool appendToBuilder(arrow::ArrayBuilder* builder,
         const std::shared_ptr<arrow::DataType>& type,
-        QoreValue val, ExceptionSink* xsink);
+        QoreValue val, const char* column, size_t row, ExceptionSink* xsink);
 
-    //! Parse a child field from an ArrowFieldInfo hash
+    //! Parse a field from an ArrowFieldInfo hash
+    /** @a depth is the depth of the field in the schema; a field of the schema itself has depth 1
+    */
     DLLLOCAL static std::shared_ptr<arrow::Field> hashToField(
-        const QoreHashNode* field_hash, ExceptionSink* xsink);
+        const QoreHashNode* field_hash, int depth, ExceptionSink* xsink);
+
+    //! Parse a child field of the field with the given name and depth
+    DLLLOCAL static std::shared_ptr<arrow::Field> childToField(
+        const QoreListNode* children, size_t i, const char* name, int depth, ExceptionSink* xsink);
 };
 
 #endif // _QORE_ARROW_HELPER_H

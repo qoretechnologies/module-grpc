@@ -1080,8 +1080,31 @@ QoreListNode* QoreArrowHelper::arrayToList(const std::shared_ptr<arrow::Array>& 
     return list.release();
 }
 
+//! Gets the node of a value for a column whose Arrow type takes values of only one Qore type
+/** A value of type bool, int, float or char gives no node and is stored as null.
+
+    @return true if OK, false if an exception was raised as the value has another type
+*/
+template<typename T>
+static bool getColumnNode(QoreCheckedValueHolder& holder, const QoreValue val, const char* column, size_t row,
+        const T*& node) {
+    switch (val.getType()) {
+        case NT_BOOLEAN:
+        case NT_INT:
+        case NT_FLOAT:
+        case NT_CHAR:
+            node = nullptr;
+            return true;
+        default:
+            break;
+    }
+    node = holder.resolve<const T>(val, "ARROW-TYPE-ERROR", "a value in row %zu of column '%s'", row, column);
+    return node != nullptr;
+}
+
 bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
-        const std::shared_ptr<arrow::DataType>& type, QoreValue val, ExceptionSink* xsink) {
+        const std::shared_ptr<arrow::DataType>& type, QoreValue val, const char* column, size_t row,
+        ExceptionSink* xsink) {
     if (val.isNothing() || val.isNull()) {
         auto status = builder->AppendNull();
         if (!status.ok()) {
@@ -1092,6 +1115,13 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
         return true;
     }
 
+    // this function calls itself for the values of nested types
+    if (type->num_fields() && q_check_stack(xsink)) {
+        return false;
+    }
+
+    // holds the node of a value that must have a certain Qore type
+    QoreCheckedValueHolder holder(xsink);
     arrow::Status status;
 
     switch (type->id()) {
@@ -1168,7 +1198,10 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
         }
 
         case arrow::Type::BINARY: {
-            const BinaryNode* bin = val.get<BinaryNode>();
+            const BinaryNode* bin;
+            if (!getColumnNode(holder, val, column, row, bin)) {
+                return false;
+            }
             if (bin) {
                 status = static_cast<arrow::BinaryBuilder*>(builder)->Append(
                     static_cast<const uint8_t*>(bin->getPtr()), bin->size());
@@ -1178,7 +1211,10 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             break;
         }
         case arrow::Type::LARGE_BINARY: {
-            const BinaryNode* bin = val.get<BinaryNode>();
+            const BinaryNode* bin;
+            if (!getColumnNode(holder, val, column, row, bin)) {
+                return false;
+            }
             if (bin) {
                 status = static_cast<arrow::LargeBinaryBuilder*>(builder)->Append(
                     static_cast<const uint8_t*>(bin->getPtr()), bin->size());
@@ -1188,7 +1224,10 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             break;
         }
         case arrow::Type::FIXED_SIZE_BINARY: {
-            const BinaryNode* bin = val.get<BinaryNode>();
+            const BinaryNode* bin;
+            if (!getColumnNode(holder, val, column, row, bin)) {
+                return false;
+            }
             if (bin) {
                 auto fsb_type = std::static_pointer_cast<arrow::FixedSizeBinaryType>(type);
                 if ((int)bin->size() != fsb_type->byte_width()) {
@@ -1206,7 +1245,10 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
         }
 
         case arrow::Type::DATE32: {
-            const DateTimeNode* dt = val.get<DateTimeNode>();
+            const DateTimeNode* dt;
+            if (!getColumnNode(holder, val, column, row, dt)) {
+                return false;
+            }
             if (dt) {
                 // Extract date components in the date's own timezone to avoid
                 // timezone offset causing an off-by-one day error
@@ -1225,7 +1267,10 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             break;
         }
         case arrow::Type::DATE64: {
-            const DateTimeNode* dt = val.get<DateTimeNode>();
+            const DateTimeNode* dt;
+            if (!getColumnNode(holder, val, column, row, dt)) {
+                return false;
+            }
             if (dt) {
                 // Extract date components in the date's own timezone
                 qore_tm info;
@@ -1244,7 +1289,10 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
         }
 
         case arrow::Type::TIMESTAMP: {
-            const DateTimeNode* dt = val.get<DateTimeNode>();
+            const DateTimeNode* dt;
+            if (!getColumnNode(holder, val, column, row, dt)) {
+                return false;
+            }
             if (dt) {
                 auto ts_type = std::static_pointer_cast<arrow::TimestampType>(type);
                 int64_t epoch = dt->getEpochSecondsUTC();
@@ -1272,7 +1320,10 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
         }
 
         case arrow::Type::TIME32: {
-            const DateTimeNode* dt = val.get<DateTimeNode>();
+            const DateTimeNode* dt;
+            if (!getColumnNode(holder, val, column, row, dt)) {
+                return false;
+            }
             if (dt) {
                 auto time_type = std::static_pointer_cast<arrow::Time32Type>(type);
                 // extract time-of-day
@@ -1292,7 +1343,10 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             break;
         }
         case arrow::Type::TIME64: {
-            const DateTimeNode* dt = val.get<DateTimeNode>();
+            const DateTimeNode* dt;
+            if (!getColumnNode(holder, val, column, row, dt)) {
+                return false;
+            }
             if (dt) {
                 auto time_type = std::static_pointer_cast<arrow::Time64Type>(type);
                 qore_tm info;
@@ -1312,7 +1366,10 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
         }
 
         case arrow::Type::DURATION: {
-            const DateTimeNode* dt = val.get<DateTimeNode>();
+            const DateTimeNode* dt;
+            if (!getColumnNode(holder, val, column, row, dt)) {
+                return false;
+            }
             if (dt) {
                 auto dur_type = std::static_pointer_cast<arrow::DurationType>(type);
                 int64_t secs = dt->getRelativeSeconds();
@@ -1400,10 +1457,9 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
         case arrow::Type::STRUCT: {
             auto struct_builder = static_cast<arrow::StructBuilder*>(builder);
             auto struct_type = std::static_pointer_cast<arrow::StructType>(type);
-            const QoreHashNode* hash = val.get<QoreHashNode>();
+            const QoreHashNode* hash = holder.resolve<const QoreHashNode>(val, "ARROW-TYPE-ERROR",
+                "a value in row %zu of column '%s'", row, column);
             if (!hash) {
-                xsink->raiseException("ARROW-TYPE-ERROR",
-                    "expected hash for struct field, got %s", val.getFullTypeName());
                 return false;
             }
             status = struct_builder->Append();
@@ -1419,7 +1475,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 auto child_field = struct_type->field(i);
                 QoreValue child_val = hash->getKeyValue(child_field->name().c_str());
                 if (!appendToBuilder(struct_builder->child_builder(i).get(),
-                        child_field->type(), child_val, xsink)) {
+                        child_field->type(), child_val, column, row, xsink)) {
                     return false;
                 }
             }
@@ -1429,10 +1485,9 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
         case arrow::Type::LIST: {
             auto list_builder = static_cast<arrow::ListBuilder*>(builder);
             auto list_type = std::static_pointer_cast<arrow::ListType>(type);
-            const QoreListNode* qlist = val.get<QoreListNode>();
+            const QoreListNode* qlist = holder.resolve<const QoreListNode>(val, "ARROW-TYPE-ERROR",
+                "a value in row %zu of column '%s'", row, column);
             if (!qlist) {
-                xsink->raiseException("ARROW-TYPE-ERROR",
-                    "expected list for list field, got %s", val.getFullTypeName());
                 return false;
             }
             status = list_builder->Append();
@@ -1447,7 +1502,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                     return false;
                 }
                 if (!appendToBuilder(value_builder, list_type->value_type(),
-                        qlist->retrieveEntry(i), xsink)) {
+                        qlist->retrieveEntry(i), column, row, xsink)) {
                     return false;
                 }
             }
@@ -1457,10 +1512,9 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
         case arrow::Type::LARGE_LIST: {
             auto list_builder = static_cast<arrow::LargeListBuilder*>(builder);
             auto list_type = std::static_pointer_cast<arrow::LargeListType>(type);
-            const QoreListNode* qlist = val.get<QoreListNode>();
+            const QoreListNode* qlist = holder.resolve<const QoreListNode>(val, "ARROW-TYPE-ERROR",
+                "a value in row %zu of column '%s'", row, column);
             if (!qlist) {
-                xsink->raiseException("ARROW-TYPE-ERROR",
-                    "expected list for large_list field, got %s", val.getFullTypeName());
                 return false;
             }
             status = list_builder->Append();
@@ -1475,7 +1529,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                     return false;
                 }
                 if (!appendToBuilder(value_builder, list_type->value_type(),
-                        qlist->retrieveEntry(i), xsink)) {
+                        qlist->retrieveEntry(i), column, row, xsink)) {
                     return false;
                 }
             }
@@ -1485,10 +1539,9 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
         case arrow::Type::FIXED_SIZE_LIST: {
             auto list_builder = static_cast<arrow::FixedSizeListBuilder*>(builder);
             auto list_type = std::static_pointer_cast<arrow::FixedSizeListType>(type);
-            const QoreListNode* qlist = val.get<QoreListNode>();
+            const QoreListNode* qlist = holder.resolve<const QoreListNode>(val, "ARROW-TYPE-ERROR",
+                "a value in row %zu of column '%s'", row, column);
             if (!qlist) {
-                xsink->raiseException("ARROW-TYPE-ERROR",
-                    "expected list for fixed_size_list field, got %s", val.getFullTypeName());
                 return false;
             }
             if (static_cast<int32_t>(qlist->size()) != list_type->list_size()) {
@@ -1509,7 +1562,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                     return false;
                 }
                 if (!appendToBuilder(value_builder, list_type->value_type(),
-                        qlist->retrieveEntry(i), xsink)) {
+                        qlist->retrieveEntry(i), column, row, xsink)) {
                     return false;
                 }
             }
@@ -1519,10 +1572,9 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
         case arrow::Type::MAP: {
             auto map_builder = static_cast<arrow::MapBuilder*>(builder);
             auto map_type = std::static_pointer_cast<arrow::MapType>(type);
-            const QoreHashNode* hash = val.get<QoreHashNode>();
+            const QoreHashNode* hash = holder.resolve<const QoreHashNode>(val, "ARROW-TYPE-ERROR",
+                "a value in row %zu of column '%s'", row, column);
             if (!hash) {
-                xsink->raiseException("ARROW-TYPE-ERROR",
-                    "expected hash for map field, got %s", val.getFullTypeName());
                 return false;
             }
             status = map_builder->Append();
@@ -1542,10 +1594,10 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 // Map keys are always strings from Qore hash keys
                 SimpleRefHolder<QoreStringNode> key_str(new QoreStringNode(hi.getKey()));
                 QoreValue key_qv(*key_str);
-                if (!appendToBuilder(key_builder, map_type->key_type(), key_qv, xsink)) {
+                if (!appendToBuilder(key_builder, map_type->key_type(), key_qv, column, row, xsink)) {
                     return false;
                 }
-                if (!appendToBuilder(item_builder, map_type->item_type(), hi.get(), xsink)) {
+                if (!appendToBuilder(item_builder, map_type->item_type(), hi.get(), column, row, xsink)) {
                     return false;
                 }
                 ++map_index;
@@ -1569,7 +1621,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
 
 std::shared_ptr<arrow::Array> QoreArrowHelper::listToArray(
         const std::shared_ptr<arrow::DataType>& type,
-        const QoreListNode* list, ExceptionSink* xsink) {
+        const QoreListNode* list, const char* column, ExceptionSink* xsink) {
     auto result = arrow::MakeBuilder(type, arrow::default_memory_pool());
     if (!result.ok()) {
         xsink->raiseException("ARROW-BUILD-ERROR",
@@ -1592,7 +1644,7 @@ std::shared_ptr<arrow::Array> QoreArrowHelper::listToArray(
         if (!(i & 0xff) && i > 0 && qore_check_cancel(xsink)) {
             return nullptr;
         }
-        if (!appendToBuilder(builder.get(), type, list->retrieveEntry(i), xsink)) {
+        if (!appendToBuilder(builder.get(), type, list->retrieveEntry(i), column, i, xsink)) {
             return nullptr;
         }
     }
@@ -1681,10 +1733,11 @@ std::shared_ptr<arrow::RecordBatch> QoreArrowHelper::columnarResultToRecordBatch
                 if (*xsink) {
                     return nullptr;
                 }
-                array = listToArray(field->type(), *list, xsink);
+                array = listToArray(field->type(), *list, column->name.c_str(), xsink);
             }
         } else if (column->data.getType() == NT_LIST) {
-            array = listToArray(field->type(), column->data.get<const QoreListNode>(), xsink);
+            array = listToArray(field->type(), column->data.get<const QoreListNode>(), column->name.c_str(),
+                xsink);
         } else {
             xsink->raiseException("ARROW-COLUMNAR-ERROR",
                 "column '%s' has type '%s'; expected list or buffer",
@@ -1907,10 +1960,23 @@ QoreHashNode* QoreArrowHelper::schemaToHash(const std::shared_ptr<arrow::Schema>
     return hash.release();
 }
 
+std::shared_ptr<arrow::Field> QoreArrowHelper::childToField(
+        const QoreListNode* children, size_t i, const char* name, int depth, ExceptionSink* xsink) {
+    QoreCheckedValueHolder holder(xsink);
+    const QoreHashNode* child_hash = holder.resolve<const QoreHashNode>(children->retrieveEntry(i),
+        "ARROW-SCHEMA-ERROR", "child %zu of field '%s'", i, name);
+    return child_hash ? hashToField(child_hash, depth + 1, xsink) : nullptr;
+}
+
 std::shared_ptr<arrow::Field> QoreArrowHelper::hashToField(
-        const QoreHashNode* field_hash, ExceptionSink* xsink) {
-    if (!field_hash) {
-        xsink->raiseException("ARROW-SCHEMA-ERROR", "null field definition");
+        const QoreHashNode* field_hash, int depth, ExceptionSink* xsink) {
+    // this function calls itself for child fields
+    if (q_check_stack(xsink)) {
+        return nullptr;
+    }
+    if (depth > max_field_depth) {
+        xsink->raiseException("ARROW-SCHEMA-ERROR", "fields are nested deeper than the maximum of %d levels",
+            max_field_depth);
         return nullptr;
     }
 
@@ -1943,7 +2009,12 @@ std::shared_ptr<arrow::Field> QoreArrowHelper::hashToField(
 
     // metadata (optional)
     std::shared_ptr<arrow::KeyValueMetadata> metadata;
-    const QoreHashNode* meta_hash = field_hash->getKeyValue("metadata").get<QoreHashNode>();
+    QoreCheckedValueHolder meta_holder(xsink);
+    const QoreHashNode* meta_hash = meta_holder.resolveOrNothing<const QoreHashNode>(
+        field_hash->getKeyValue("metadata"), "ARROW-SCHEMA-ERROR", "'metadata' of field '%s'", name_str->c_str());
+    if (*xsink) {
+        return nullptr;
+    }
     if (meta_hash) {
         metadata = hashToMetadata(meta_hash, xsink);
         if (*xsink) {
@@ -1952,8 +2023,12 @@ std::shared_ptr<arrow::Field> QoreArrowHelper::hashToField(
     }
 
     // children (for nested types that need them at construction time)
-    QoreValue children_val = field_hash->getKeyValue("children");
-    const QoreListNode* children = children_val.get<QoreListNode>();
+    QoreCheckedValueHolder children_holder(xsink);
+    const QoreListNode* children = children_holder.resolveOrNothing<const QoreListNode>(
+        field_hash->getKeyValue("children"), "ARROW-SCHEMA-ERROR", "'children' of field '%s'", name_str->c_str());
+    if (*xsink) {
+        return nullptr;
+    }
     if (children && children->size() > 0) {
         // For struct, list, map types - we need to build child fields
         if (data_type->id() == arrow::Type::STRUCT) {
@@ -1962,8 +2037,7 @@ std::shared_ptr<arrow::Field> QoreArrowHelper::hashToField(
                 if (i && !(i % 100) && qore_check_cancel(xsink, "building Arrow struct fields")) {
                     return nullptr;
                 }
-                const QoreHashNode* child_hash = children->retrieveEntry(i).get<QoreHashNode>();
-                auto child_field = hashToField(child_hash, xsink);
+                auto child_field = childToField(children, i, name_str->c_str(), depth, xsink);
                 if (!child_field) {
                     return nullptr;
                 }
@@ -1971,35 +2045,30 @@ std::shared_ptr<arrow::Field> QoreArrowHelper::hashToField(
             }
             data_type = arrow::struct_(child_fields);
         } else if (data_type->id() == arrow::Type::LIST && children->size() >= 1) {
-            const QoreHashNode* child_hash = children->retrieveEntry(0).get<QoreHashNode>();
-            auto child_field = hashToField(child_hash, xsink);
+            auto child_field = childToField(children, 0, name_str->c_str(), depth, xsink);
             if (!child_field) {
                 return nullptr;
             }
             data_type = arrow::list(child_field);
         } else if (data_type->id() == arrow::Type::LARGE_LIST && children->size() >= 1) {
-            const QoreHashNode* child_hash = children->retrieveEntry(0).get<QoreHashNode>();
-            auto child_field = hashToField(child_hash, xsink);
+            auto child_field = childToField(children, 0, name_str->c_str(), depth, xsink);
             if (!child_field) {
                 return nullptr;
             }
             data_type = arrow::large_list(child_field);
         } else if (data_type->id() == arrow::Type::FIXED_SIZE_LIST && children->size() >= 1) {
-            const QoreHashNode* child_hash = children->retrieveEntry(0).get<QoreHashNode>();
-            auto child_field = hashToField(child_hash, xsink);
+            auto child_field = childToField(children, 0, name_str->c_str(), depth, xsink);
             if (!child_field) {
                 return nullptr;
             }
             auto list_type = std::static_pointer_cast<arrow::FixedSizeListType>(data_type);
             data_type = arrow::fixed_size_list(child_field, list_type->list_size());
         } else if (data_type->id() == arrow::Type::MAP && children->size() >= 2) {
-            const QoreHashNode* key_hash = children->retrieveEntry(0).get<QoreHashNode>();
-            auto key_field = hashToField(key_hash, xsink);
+            auto key_field = childToField(children, 0, name_str->c_str(), depth, xsink);
             if (!key_field) {
                 return nullptr;
             }
-            const QoreHashNode* val_hash = children->retrieveEntry(1).get<QoreHashNode>();
-            auto val_field = hashToField(val_hash, xsink);
+            auto val_field = childToField(children, 1, name_str->c_str(), depth, xsink);
             if (!val_field) {
                 return nullptr;
             }
@@ -2019,8 +2088,13 @@ std::shared_ptr<arrow::Schema> QoreArrowHelper::hashToSchema(
         if (i && !(i % 100) && qore_check_cancel(xsink, "building Arrow schema from hash")) {
             return nullptr;
         }
-        const QoreHashNode* field_hash = fields->retrieveEntry(i).get<QoreHashNode>();
-        auto field = hashToField(field_hash, xsink);
+        QoreCheckedValueHolder holder(xsink);
+        const QoreHashNode* field_hash = holder.resolve<const QoreHashNode>(fields->retrieveEntry(i),
+            "ARROW-SCHEMA-ERROR", "field definition %zu", i);
+        if (!field_hash) {
+            return nullptr;
+        }
+        auto field = hashToField(field_hash, 1, xsink);
         if (!field) {
             return nullptr;
         }

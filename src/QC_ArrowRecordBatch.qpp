@@ -202,7 +202,8 @@ static bool ArrowRecordBatch::supportsColumnarTemporalBuffers() {
         all lists must have the same length and every schema field must be present
 
     @throw ARROW-BUILD-ERROR if the data cannot be converted to Arrow format
-    @throw ARROW-SCHEMA-ERROR if column names don't match the schema or row counts differ
+    @throw ARROW-SCHEMA-ERROR if column names don't match the schema, a column is not a list or row counts differ
+    @throw ARROW-TYPE-ERROR if a value has a type that its column cannot take; see @ref grpcarrowvalues
 
     @par Example:
     @code{.py}
@@ -228,8 +229,12 @@ ArrowRecordBatch::constructor(ArrowSchema[QoreArrowSchemaHolder] schema, hash<au
             return;
         }
         auto field = arrow_schema->field(i);
-        QoreValue col_val = columns->getKeyValue(field->name().c_str());
-        const QoreListNode* list = col_val.get<QoreListNode>();
+        QoreCheckedValueHolder value_holder(xsink);
+        const QoreListNode* list = value_holder.resolveOrNothing<const QoreListNode>(
+            columns->getKeyValue(field->name().c_str()), "ARROW-SCHEMA-ERROR", "column '%s'", field->name().c_str());
+        if (*xsink) {
+            return;
+        }
         if (!list) {
             xsink->raiseException("ARROW-SCHEMA-ERROR",
                 "missing column '%s' in data hash", field->name().c_str());
@@ -245,7 +250,7 @@ ArrowRecordBatch::constructor(ArrowSchema[QoreArrowSchemaHolder] schema, hash<au
             return;
         }
 
-        auto array = QoreArrowHelper::listToArray(field->type(), list, xsink);
+        auto array = QoreArrowHelper::listToArray(field->type(), list, field->name().c_str(), xsink);
         if (!array) {
             return;
         }
@@ -266,6 +271,7 @@ ArrowRecordBatch::constructor(ArrowSchema[QoreArrowSchemaHolder] schema, hash<au
         as \c NOTHING (null)
 
     @throw ARROW-BUILD-ERROR if the data cannot be converted to Arrow format
+    @throw ARROW-TYPE-ERROR if a value has a type that its column cannot take; see @ref grpcarrowvalues
 
     @par Example:
     @code{.py}
@@ -296,7 +302,12 @@ ArrowRecordBatch::constructor(ArrowSchema[QoreArrowSchemaHolder] schema, list<ha
             if (r && !(r % 100) && qore_check_cancel(xsink, "transposing rows to Arrow columns")) {
                 return;
             }
-            const QoreHashNode* row = rows->retrieveEntry(r).get<QoreHashNode>();
+            QoreCheckedValueHolder value_holder(xsink);
+            const QoreHashNode* row = value_holder.resolveOrNothing<const QoreHashNode>(rows->retrieveEntry(r),
+                "ARROW-SCHEMA-ERROR", "row %zu", static_cast<size_t>(r));
+            if (*xsink) {
+                return;
+            }
             if (row) {
                 col_list->push(row->getKeyValue(field->name().c_str()).refSelf(), xsink);
             } else {
@@ -307,7 +318,7 @@ ArrowRecordBatch::constructor(ArrowSchema[QoreArrowSchemaHolder] schema, list<ha
             }
         }
 
-        auto array = QoreArrowHelper::listToArray(field->type(), *col_list, xsink);
+        auto array = QoreArrowHelper::listToArray(field->type(), *col_list, field->name().c_str(), xsink);
         if (!array) {
             return;
         }

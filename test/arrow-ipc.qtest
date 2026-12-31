@@ -106,6 +106,11 @@ public class ArrowIpcTest inherits QUnit::Test {
         addTestCase("negative column index", \testNegativeColumnIndex());
         addTestCase("invalid type name", \testInvalidTypeName());
         addTestCase("invalid record batch IPC", \testInvalidRecordBatchIpc());
+        addTestCase("kinds of field definitions", \testFieldDefinitionKinds());
+        addTestCase("depth of field definitions", \testFieldDefinitionDepth());
+        addTestCase("kinds of columns", \testColumnKinds());
+        addTestCase("kinds of column values", \testColumnValueKinds());
+        addTestCase("values stored as null", \testValuesStoredAsNull());
 
         set_return_value(main());
     }
@@ -1294,7 +1299,127 @@ public class ArrowIpcTest inherits QUnit::Test {
         });
     }
 
+    testFieldDefinitionKinds() {
+        assertThrows("ARROW-SCHEMA-ERROR", "field definition 1 must be a hash", sub () {
+            ArrowSchema schema(({"name": "a", "type": "int32"}, "a longer string"));
+        });
+        assertThrows("ARROW-SCHEMA-ERROR", "field definition 0 must be a hash", sub () {
+            ArrowSchema schema((1,));
+        });
+        assertThrows("ARROW-SCHEMA-ERROR", "field definition 0 must be a hash", sub () {
+            ArrowSchema schema(((1, 2),));
+        });
+        assertThrows("ARROW-SCHEMA-ERROR", "'metadata' of field 'a' must be a hash", sub () {
+            ArrowSchema schema(({"name": "a", "type": "int32", "metadata": "a longer string"},));
+        });
+        assertThrows("ARROW-SCHEMA-ERROR", "'children' of field 'a' must be a list", sub () {
+            ArrowSchema schema(({"name": "a", "type": "struct", "children": {"name": "b", "type": "int32"}},));
+        });
+
+        hash<auto> child = {"name": "b", "type": "int32"};
+        foreach string type in ("struct", "list", "large_list", "fixed_size_list[2]", "map") {
+            assertThrows("ARROW-SCHEMA-ERROR", "child 0 of field 'a' must be a hash", sub () {
+                ArrowSchema schema(({"name": "a", "type": type, "children": ("a longer string", child)},));
+            }, NOTHING, type);
+        }
+        foreach string type in ("struct", "map") {
+            assertThrows("ARROW-SCHEMA-ERROR", "child 1 of field 'a' must be a hash", sub () {
+                ArrowSchema schema(({"name": "a", "type": type, "children": (child, (1, 2))},));
+            }, NOTHING, type);
+        }
+
+        # members without a value are the same as missing ones
+        ArrowSchema schema(({"name": "a", "type": "int32", "metadata": NOTHING, "children": NULL},));
+        assertEq(("a",), schema.fieldNames());
+    }
+
+    testFieldDefinitionDepth() {
+        ArrowSchema schema((createNestedField(128),));
+        assertEq(("f",), schema.fieldNames());
+        assertThrows("ARROW-SCHEMA-ERROR", "deeper than the maximum of 128 levels", sub () {
+            ArrowSchema deep((createNestedField(129),));
+        });
+    }
+
+    testColumnKinds() {
+        ArrowSchema schema(createSimpleFields());
+        assertThrows("ARROW-SCHEMA-ERROR", "column 'name' must be a list", sub () {
+            ArrowRecordBatch batch(schema, {"id": (1,), "name": "a longer string"});
+        });
+        assertThrows("ARROW-SCHEMA-ERROR", "column 'id' must be a list", sub () {
+            ArrowRecordBatch batch(schema, {"id": {"a": 1}, "name": ("a",)});
+        });
+        assertThrows("ARROW-SCHEMA-ERROR", "missing column 'name'", sub () {
+            ArrowRecordBatch batch(schema, {"id": (1,), "name": NOTHING});
+        });
+    }
+
+    testColumnValueKinds() {
+        foreach string type in ("binary", "large_binary", "fixed_size_binary[2]") {
+            checkValueError(type, "a longer string", "a binary");
+            checkValueError(type, "ab", "a binary");
+            checkValueError(type, 2026-01-02, "a binary");
+            checkValueError(type, 1.5n, "a binary");
+            checkValueError(type, {"a": 1}, "a binary");
+        }
+        foreach string type in ("date32", "date64", "timestamp[us]", "time32[ms]", "time64[us]", "duration[us]") {
+            checkValueError(type, "2026-01-02T00:00:00", "a date");
+            checkValueError(type, "2026", "a date");
+            checkValueError(type, <abcd>, "a date");
+            checkValueError(type, 1.5n, "a date");
+            checkValueError(type, (1, 2), "a date");
+        }
+
+        hash<auto> child = {"name": "item", "type": "int32"};
+        checkValueError("struct", (1, 2), "a hash", (child,));
+        checkValueError("struct", "a longer string", "a hash", (child,));
+        checkValueError("map", (1, 2), "a hash", (child, child));
+        foreach string type in ("list", "large_list", "fixed_size_list[1]") {
+            checkValueError(type, {"a": 1}, "a list", (child,));
+            checkValueError(type, "a longer string", "a list", (child,));
+        }
+
+        # a value in a nested value gives the row and the column of the outer value
+        checkValueError("list", ("a longer string",), "a date", ({"name": "item", "type": "date32"},));
+        checkValueError("struct", {"d": "a longer string"}, "a binary", ({"name": "d", "type": "binary"},));
+
+        # the same with rows
+        ArrowSchema schema(({"name": "c", "type": "date32"},));
+        assertThrows("ARROW-TYPE-ERROR", "row 1 of column 'c' must be a date", sub () {
+            ArrowRecordBatch batch(schema, ({"c": 2026-01-02, "n": 1}, {"c": "a longer string", "n": 1}));
+        });
+    }
+
+    testValuesStoredAsNull() {
+        foreach string type in ("binary", "date32", "timestamp[us]", "duration[us]") {
+            ArrowSchema schema(({"name": "c", "type": type},));
+            # the last integer has more than 48 bits
+            ArrowRecordBatch batch(schema, {"c": (NOTHING, NULL, True, 5, 1.5, 4611686018427387904)});
+            list<auto> column = batch.column("c");
+            assertEq(6, column.size(), type);
+            foreach auto value in (column) {
+                assertEq(NOTHING, value, sprintf("%s row %d", type, $#));
+            }
+        }
+    }
+
     # --- Helpers ---
+
+    # Checks the exception for a value in the second row of a column that cannot take it
+    private checkValueError(string type, auto value, string expected, *list<auto> children) {
+        ArrowSchema schema(({"name": "c", "type": type, "children": children},));
+        assertThrows("ARROW-TYPE-ERROR", sprintf("row 1 of column 'c' must be %s; got type", expected), sub () {
+            ArrowRecordBatch batch(schema, {"c": (NOTHING, value)});
+        }, NOTHING, sprintf("%s: %s", type, value.type()));
+    }
+
+    # Returns a field definition with the given number of levels
+    private hash<auto> createNestedField(int depth) {
+        if (depth == 1) {
+            return {"name": "f", "type": "int32"};
+        }
+        return {"name": "f", "type": "struct", "children": (createNestedField(depth - 1),)};
+    }
 
     private auto createSimpleFields() {
         return (
