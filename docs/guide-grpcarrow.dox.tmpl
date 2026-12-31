@@ -104,8 +104,11 @@
 
     A date or duration that is out of the range of the type of its column raises an \c ARROW-TYPE-ERROR exception,
     too.  A column of nanoseconds holds dates from 1677-09-21 to 2262-04-11 and durations of up to 292 years, a column
-    of microseconds about 292000 years in both directions.  A relative date is not accepted for \c "date32" and
-    \c "date64".  Reading a duration of more than 2147483647 hours raises an \c INVALID-DATE exception.
+    of microseconds about 292000 years in both directions.  Reading a duration of more than 2147483647 hours raises an
+    \c INVALID-DATE exception.
+
+    Date and timestamp columns (\c "date32", \c "date64", \c "timestamp") take absolute dates, and duration columns take
+    relative dates; the other kind raises an \c ARROW-TYPE-ERROR exception.
 
     A null value of a type with a fixed size, such as \c "fixed_size_list[N]", takes as much memory as another value;
     a null value of a type without a fixed size counts as 8 bytes.

@@ -95,8 +95,8 @@ public class ArrowFlightDataProvider inherits AbstractDataProvider {
                 "display_name": "Max Arrow converted size",
                 "short_desc": "The maximum size of the values converted from a record batch received",
                 "type": AbstractDataProviderType::get(SoftIntType),
-                "desc": "The maximum estimated size in bytes of the values that are made from one Arrow record batch received "
-                    "from the server; `0` means no limit; the default is `2147483648` (2 GiB).\n\n"
+                "desc": "The maximum estimated size in bytes of the values that are made from one Arrow record batch "
+                    "received from the server; `0` means no limit; the default is `2147483648` (2 GiB).\n\n"
                     "A record batch whose values need more raises an `ARROW-IPC-ERROR` exception.  Ignored when "
                     "`grpcchannel` is set.",
             },

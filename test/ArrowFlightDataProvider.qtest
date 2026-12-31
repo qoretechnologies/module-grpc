@@ -161,6 +161,18 @@ class TestTransformHandler inherits ArrowFlightDatasetHandler {
     }
 }
 
+#! A connection that sets a limit of its own for the values made from a record batch
+class LimitedFlightConnection inherits ArrowFlightConnection {
+    constructor(string url) : ArrowFlightConnection("limits", "own limits", url, {}) {
+    }
+
+    private hash<GrpcChannelOptions> getChannelOptions() {
+        hash<GrpcChannelOptions> rv = ArrowFlightConnection::getChannelOptions();
+        rv.arrow_read_options = <ArrowReadOptions>{"max_converted_size": 1};
+        return rv;
+    }
+}
+
 public class ArrowFlightDataProviderTest inherits QUnit::Test {
     private {
         #! Server port
@@ -764,6 +776,11 @@ public class ArrowFlightDataProviderTest inherits QUnit::Test {
         AbstractDataProvider arrow_get = arrow_conn.getDataProvider().getChildProvider("sales")
             .getChildProvider("get");
         assertEq(3, arrow_get.doRequest(NOTHING).size());
+
+        # the limits of a subclass that overrides getChannelOptions()
+        LimitedFlightConnection own_conn(flight_url);
+        AbstractDataProvider own_get = own_conn.getDataProvider().getChildProvider("sales").getChildProvider("get");
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 1 bytes", \own_get.doRequest(), (NOTHING,));
 
         # limits large enough for the responses
         ArrowFlightConnection ok_conn("limits", "size limits", flight_url, {}, {

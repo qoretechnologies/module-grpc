@@ -218,8 +218,8 @@ static bool getEpochValue(const DateTimeNode& dt, arrow::TimeUnit::type unit, in
 }
 
 //! Gets the duration in the given unit
-/** Each function of the date returns the whole duration in its unit, or the limit of a 64-bit integer if the
-    duration is beyond it; a value at the limit is therefore out of range, too.
+/** The date must be relative.  Each function of the date returns the whole duration in its unit, or the limit of a
+    64-bit integer if the duration is beyond it; a value at the limit is therefore out of range, too.
 
     @return false if the value is out of the range of a 64-bit integer
 */
@@ -254,6 +254,13 @@ static bool raiseDateRange(const arrow::DataType& type, const char* column, size
 static bool raiseRelativeDate(const arrow::DataType& type, const char* column, size_t row, ExceptionSink* xsink) {
     xsink->raiseException("ARROW-TYPE-ERROR", "the date in row %zu of column '%s' is a relative date; the Arrow type "
         "'%s' needs an absolute date", row, column, type.ToString().c_str());
+    return false;
+}
+
+//! Raises the exception for an absolute date in a column of durations; returns false
+static bool raiseAbsoluteDate(const arrow::DataType& type, const char* column, size_t row, ExceptionSink* xsink) {
+    xsink->raiseException("ARROW-TYPE-ERROR", "the date in row %zu of column '%s' is an absolute date; the Arrow type "
+        "'%s' needs a relative date", row, column, type.ToString().c_str());
     return false;
 }
 
@@ -1830,6 +1837,9 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             if (dt) {
                 auto ts_type = std::static_pointer_cast<arrow::TimestampType>(type);
                 int64_t ts_val;
+                if (dt->isRelative()) {
+                    return raiseRelativeDate(*type, column, row, xsink);
+                }
                 if (!getEpochValue(*dt, ts_type->unit(), ts_val)) {
                     return raiseDateRange(*type, column, row, xsink);
                 }
@@ -1900,6 +1910,9 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             if (dt) {
                 auto dur_type = std::static_pointer_cast<arrow::DurationType>(type);
                 int64_t dv;
+                if (!dt->isRelative()) {
+                    return raiseAbsoluteDate(*type, column, row, xsink);
+                }
                 if (!getDurationValue(*dt, dur_type->unit(), dv)) {
                     return raiseDateRange(*type, column, row, xsink);
                 }

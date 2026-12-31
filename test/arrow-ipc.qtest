@@ -827,11 +827,23 @@ public class ArrowIpcTest inherits QUnit::Test {
         checkDateRefused("duration[ms]", years(300000000));
 
         # a duration is not a calendar date
-        foreach string type in ("date32", "date64") {
+        foreach string type in ("date32", "date64", "timestamp[s]", "timestamp[ms]", "timestamp[us]", "timestamp[ns]",
+            "timestamp[us, tz=UTC]") {
             ArrowSchema schema(({"name": "c", "type": type},));
             foreach date value in ((90s, P2D, 0s)) {
                 assertThrows("ARROW-TYPE-ERROR", "row 1 of column 'c' is a relative date", sub () {
-                    ArrowRecordBatch bad(schema, {"c": (d2300, value)});
+                    ArrowRecordBatch bad(schema, {"c": (base, value)});
+                }, NOTHING, type);
+            }
+        }
+
+        # and a calendar date is not a duration
+        foreach string unit in ("s", "ms", "us", "ns") {
+            string type = "duration[" + unit + "]";
+            ArrowSchema schema(({"name": "c", "type": type},));
+            foreach date value in ((base, now_us(), d2300, d1600)) {
+                assertThrows("ARROW-TYPE-ERROR", "row 1 of column 'c' is an absolute date", sub () {
+                    ArrowRecordBatch bad(schema, {"c": (90s, value)});
                 }, NOTHING, type);
             }
         }

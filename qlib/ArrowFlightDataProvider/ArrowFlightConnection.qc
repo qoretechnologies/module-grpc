@@ -91,8 +91,9 @@ public class ArrowFlightConnection inherits ConnectionProvider::AbstractConnecti
                     "display_name": "Max Arrow converted size",
                     "short_desc": "The maximum size of the values converted from a record batch received",
                     "type": "int",
-                    "desc": "The maximum estimated size in bytes of the values that are made from one Arrow record batch received "
-                        "from the server; `0` means no limit; the default is `2147483648` (2 GiB).\n\n"
+                    "desc": "The maximum estimated size in bytes of the values that are made from one Arrow "
+                        "record batch received from the server; `0` means no limit; the default is `2147483648` "
+                        "(2 GiB).\n\n"
                         "A record batch whose values need more raises an `ARROW-IPC-ERROR` exception.",
                 },
                 "timeout_ms": <ConnectionOptionInfo>{
@@ -149,11 +150,17 @@ public class ArrowFlightConnection inherits ConnectionProvider::AbstractConnecti
         if (self.opts.timeout_ms) {
             provider_opts.timeout_ms = self.opts.timeout_ms;
         }
-        # the data provider has an option with the same name for each size limit
-        foreach string opt in (("max_message_size", "max_response_body_size", "arrow_max_uncompressed_size",
-            "arrow_max_converted_size")) {
-            if (exists self.opts{opt}) {
-                provider_opts{opt} = self.opts{opt};
+        # the size limits are those of the connection's channels, also if a subclass overrides getChannelOptions()
+        hash<GrpcChannelOptions> channel_opts = getChannelOptions();
+        foreach string opt in (("max_message_size", "max_response_body_size")) {
+            if (exists channel_opts{opt}) {
+                provider_opts{opt} = channel_opts{opt};
+            }
+        }
+        *hash<ArrowReadOptions> read_options = channel_opts.arrow_read_options;
+        foreach string opt in (("max_uncompressed_size", "max_converted_size")) {
+            if (exists read_options{opt}) {
+                provider_opts{"arrow_" + opt} = read_options{opt};
             }
         }
         *hash<auto> tls_options = self.opts{TlsOptions};
