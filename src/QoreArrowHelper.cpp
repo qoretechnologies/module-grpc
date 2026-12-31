@@ -173,6 +173,83 @@ static bool getSecondsOfDay(const qore_tm& info, const char* column, size_t row,
     return true;
 }
 
+//! Gets the days since the Unix epoch of the date in its own time zone
+/** @return false if the days are out of the range of a 32-bit integer
+*/
+static bool getEpochDays(const DateTimeNode& dt, int32_t& days) {
+    qore_tm info;
+    dt.getInfo(info);
+    int year;
+    if (__builtin_sub_overflow(info.year, 1900, &year)) {
+        return false;
+    }
+    struct tm tm_info = {};
+    tm_info.tm_year = year;
+    tm_info.tm_mon = info.month - 1;
+    tm_info.tm_mday = info.day;
+    int64_t epoch_days = static_cast<int64_t>(timegm(&tm_info)) / 86400;
+    days = static_cast<int32_t>(epoch_days);
+    return days == epoch_days;
+}
+
+//! Gets the time since the Unix epoch in the given unit
+/** @return false if the value is out of the range of a 64-bit integer
+*/
+static bool getEpochValue(const DateTimeNode& dt, arrow::TimeUnit::type unit, int64_t& value) {
+    __int128 secs = dt.getEpochSecondsUTC();
+    int us = dt.getMicrosecond();
+    __int128 v = 0;
+    switch (unit) {
+        case arrow::TimeUnit::SECOND:
+            v = secs;
+            break;
+        case arrow::TimeUnit::MILLI:
+            v = secs * 1000 + us / 1000;
+            break;
+        case arrow::TimeUnit::MICRO:
+            v = secs * 1000000 + us;
+            break;
+        case arrow::TimeUnit::NANO:
+            v = (secs * 1000000 + us) * 1000;
+            break;
+    }
+    value = static_cast<int64_t>(v);
+    return value == v;
+}
+
+//! Gets the duration in the given unit
+/** Each function of the date returns the whole duration in its unit, or the limit of a 64-bit integer if the
+    duration is beyond it; a value at the limit is therefore out of range, too.
+
+    @return false if the value is out of the range of a 64-bit integer
+*/
+static bool getDurationValue(const DateTimeNode& dt, arrow::TimeUnit::type unit, int64_t& value) {
+    switch (unit) {
+        case arrow::TimeUnit::SECOND:
+            value = dt.getRelativeSeconds();
+            break;
+        case arrow::TimeUnit::MILLI:
+            value = dt.getRelativeMilliseconds();
+            break;
+        case arrow::TimeUnit::MICRO:
+            value = dt.getRelativeMicroseconds();
+            break;
+        case arrow::TimeUnit::NANO:
+            if (__builtin_mul_overflow(static_cast<int64_t>(dt.getRelativeMicroseconds()), 1000, &value)) {
+                return false;
+            }
+            break;
+    }
+    return value != std::numeric_limits<int64_t>::min() && value != std::numeric_limits<int64_t>::max();
+}
+
+//! Raises the exception for a date that is out of the range of the type of its column; returns false
+static bool raiseDateRange(const arrow::DataType& type, const char* column, size_t row, ExceptionSink* xsink) {
+    xsink->raiseException("ARROW-TYPE-ERROR", "the date in row %zu of column '%s' is out of the range of the Arrow "
+        "type '%s'", row, column, type.ToString().c_str());
+    return false;
+}
+
 //! Splits a type string into its name and its parameters
 /** @param type_name the type string, such as \c "timestamp[us]"
     @param base the name of the type, such as \c "timestamp"
@@ -1704,16 +1781,10 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 return false;
             }
             if (dt) {
-                // Extract date components in the date's own timezone to avoid
-                // timezone offset causing an off-by-one day error
-                qore_tm info;
-                dt->getInfo(info);
-                struct tm tm_info = {};
-                tm_info.tm_year = info.year - 1900;
-                tm_info.tm_mon = info.month - 1;
-                tm_info.tm_mday = info.day;
-                time_t epoch = timegm(&tm_info);
-                int32_t days = (int32_t)(epoch / 86400);
+                int32_t days;
+                if (!getEpochDays(*dt, days)) {
+                    return raiseDateRange(*type, column, row, xsink);
+                }
                 status = static_cast<arrow::Date32Builder*>(builder)->Append(days);
             } else {
                 return appendNull(builder, *type, column, row, null_bytes, xsink);
@@ -1726,15 +1797,11 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 return false;
             }
             if (dt) {
-                // Extract date components in the date's own timezone
-                qore_tm info;
-                dt->getInfo(info);
-                struct tm tm_info = {};
-                tm_info.tm_year = info.year - 1900;
-                tm_info.tm_mon = info.month - 1;
-                tm_info.tm_mday = info.day;
-                time_t epoch = timegm(&tm_info);
-                int64_t ms = static_cast<int64_t>(epoch) * 1000;
+                int32_t days;
+                if (!getEpochDays(*dt, days)) {
+                    return raiseDateRange(*type, column, row, xsink);
+                }
+                int64_t ms = static_cast<int64_t>(days) * 86400000;
                 status = static_cast<arrow::Date64Builder*>(builder)->Append(ms);
             } else {
                 return appendNull(builder, *type, column, row, null_bytes, xsink);
@@ -1749,22 +1816,9 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             }
             if (dt) {
                 auto ts_type = std::static_pointer_cast<arrow::TimestampType>(type);
-                int64_t epoch = dt->getEpochSecondsUTC();
-                int64_t us = dt->getMicrosecond();
-                int64_t ts_val = 0;
-                switch (ts_type->unit()) {
-                    case arrow::TimeUnit::SECOND:
-                        ts_val = epoch;
-                        break;
-                    case arrow::TimeUnit::MILLI:
-                        ts_val = epoch * 1000 + us / 1000;
-                        break;
-                    case arrow::TimeUnit::MICRO:
-                        ts_val = epoch * 1000000 + us;
-                        break;
-                    case arrow::TimeUnit::NANO:
-                        ts_val = epoch * 1000000000 + us * 1000;
-                        break;
+                int64_t ts_val;
+                if (!getEpochValue(*dt, ts_type->unit(), ts_val)) {
+                    return raiseDateRange(*type, column, row, xsink);
                 }
                 status = static_cast<arrow::TimestampBuilder*>(builder)->Append(ts_val);
             } else {
@@ -1832,21 +1886,9 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             }
             if (dt) {
                 auto dur_type = std::static_pointer_cast<arrow::DurationType>(type);
-                // each of these functions returns the whole duration in its unit
-                int64_t dv = 0;
-                switch (dur_type->unit()) {
-                    case arrow::TimeUnit::SECOND:
-                        dv = dt->getRelativeSeconds();
-                        break;
-                    case arrow::TimeUnit::MILLI:
-                        dv = dt->getRelativeMilliseconds();
-                        break;
-                    case arrow::TimeUnit::MICRO:
-                        dv = dt->getRelativeMicroseconds();
-                        break;
-                    case arrow::TimeUnit::NANO:
-                        dv = dt->getRelativeMicroseconds() * 1000;
-                        break;
+                int64_t dv;
+                if (!getDurationValue(*dt, dur_type->unit(), dv)) {
+                    return raiseDateRange(*type, column, row, xsink);
                 }
                 status = static_cast<arrow::DurationBuilder*>(builder)->Append(dv);
             } else {

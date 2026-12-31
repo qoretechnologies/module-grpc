@@ -100,6 +100,7 @@ public class ArrowIpcTest inherits QUnit::Test {
         addTestCase("additional duration types", \testAdditionalDurationTypes());
         addTestCase("values of durations", \testDurationValues());
         addTestCase("additional timestamp types", \testAdditionalTimestampTypes());
+        addTestCase("ranges of dates and durations", \testDateRanges());
         addTestCase("additional time types", \testAdditionalTimeTypes());
         addTestCase("large string and binary", \testLargeStringBinaryTypes());
         addTestCase("large list type", \testLargeListType());
@@ -792,6 +793,59 @@ public class ArrowIpcTest inherits QUnit::Test {
         assertEq(now, result.ts_ns[0]);
         auto info = batch.schema().info();
         assertEq("timestamp[ns]", info.fields[0].type);
+    }
+
+    testDateRanges() {
+        date d2300 = 2300-01-01T00:00:00Z;
+        date d1600 = 1600-01-01T00:00:00Z;
+        foreach string type in ("timestamp[s]", "timestamp[ms]", "timestamp[us]", "date32", "date64") {
+            checkDatesStored(type, (d2300, d1600));
+        }
+        checkDateRefused("timestamp[ns]", d2300);
+        checkDateRefused("timestamp[ns]", d1600);
+
+        # the first and the last microsecond in the range of the nanoseconds, and those beside them
+        checkDatesStored("timestamp[ns]", (1677-09-21T00:12:43.145225Z, 2262-04-11T23:47:16.854775Z));
+        checkDateRefused("timestamp[ns]", 1677-09-21T00:12:43.145224Z);
+        checkDateRefused("timestamp[ns]", 2262-04-11T23:47:16.854776Z);
+
+        # the ranges of the other units
+        date base = 2026-01-01T00:00:00Z;
+        checkDateRefused("timestamp[us]", base + years(300000));
+        checkDateRefused("timestamp[ms]", base + years(300000000));
+        checkDateRefused("date32", base + years(6000000));
+        checkDateRefused("date64", base + years(6000000));
+
+        # 2562047 hours are the last whole hour in the range of the nanoseconds
+        list<int> expected = (9223369200000000, -9223369200000000);
+        assertEq(expected, getStoredDurations("duration[ns]", (2562047h, -2562047h)), "duration[ns]");
+        checkDateRefused("duration[ns]", 2562048h);
+        checkDateRefused("duration[ns]", -2562048h);
+        assertEq((9223372800000000,), getStoredDurations("duration[us]", (2562048h,)), "duration[us]");
+        checkDateRefused("duration[us]", years(300000));
+        checkDateRefused("duration[us]", years(-300000));
+        checkDateRefused("duration[ms]", years(300000000));
+
+        # the row of the value is named
+        ArrowSchema schema(({"name": "c", "type": "timestamp[ns]"},));
+        assertThrows("ARROW-TYPE-ERROR", "row 2 of column 'c'", sub () {
+            ArrowRecordBatch bad(schema, {"c": (base, NOTHING, d2300)});
+        });
+    }
+
+    #! Checks that a column of the given type returns the dates that were stored
+    private checkDatesStored(string type, list<date> values) {
+        ArrowSchema schema(({"name": "c", "type": type},));
+        ArrowRecordBatch batch(schema, {"c": values});
+        assertEq(values, batch.toColumns().c, type);
+    }
+
+    #! Checks that a column of the given type refuses the date
+    private checkDateRefused(string type, date value) {
+        ArrowSchema schema(({"name": "c", "type": type},));
+        assertThrows("ARROW-TYPE-ERROR", "row 0 of column 'c' is out of the range of the Arrow type", sub () {
+            ArrowRecordBatch bad(schema, {"c": (value,)});
+        }, NOTHING, type);
     }
 
     testAdditionalTimeTypes() {
