@@ -22,7 +22,7 @@ if (UNIX AND NOT APPLE)
     set(LINUX TRUE)
 endif()
 
-find_package(Qore 2.0 REQUIRED)
+find_package(Qore 3.0 REQUIRED)
 list(APPEND QORE_DOXYGEN_MODULES protobuf AsyncSocketIo HttpClientIo HttpServerAsyncIo
     ConnectionProvider DataProvider RestClient Util)
 option(QORE_GRPC_STRICT_DOCS "Fail gRPC documentation builds on warnings" OFF)

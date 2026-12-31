@@ -204,11 +204,12 @@ private:
     static constexpr int max_field_depth = 128;
 
     //! Append a Qore value to an Arrow ArrayBuilder
-    /** @a column and @a row give the position of the value for exceptions
+    /** @a column and @a row give the position of the value for exceptions; @a null_bytes is the size of the null values
+        of the column so far
     */
     DLLLOCAL static bool appendToBuilder(arrow::ArrayBuilder* builder,
         const std::shared_ptr<arrow::DataType>& type,
-        QoreValue val, const char* column, size_t row, ExceptionSink* xsink);
+        QoreValue val, const char* column, size_t row, int64_t& null_bytes, ExceptionSink* xsink);
 
     //! Parse a field from an ArrowFieldInfo hash
     /** @a depth is the depth of the field in the schema; a field of the schema itself has depth 1

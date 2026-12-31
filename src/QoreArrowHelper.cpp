@@ -28,6 +28,7 @@
 
 #include <arrow/array.h>
 #include <arrow/builder.h>
+#include <arrow/extension_type.h>
 #include <arrow/type.h>
 #include <arrow/io/memory.h>
 #ifdef QORE_GRPC_HAVE_ARROW_C_DATA_INTEROP
@@ -39,7 +40,11 @@
 #include <arrow/util/decimal.h>
 #include <arrow/util/float16.h>
 
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -104,6 +109,204 @@ static bool arrowTypeIsMicrosecondTemporal(const std::shared_ptr<arrow::DataType
         return std::static_pointer_cast<arrow::DurationType>(type)->unit() == arrow::TimeUnit::MICRO;
     }
     return false;
+}
+
+//! The largest size of a fixed-size binary value: Arrow handles its size in bits as a 32-bit integer
+static constexpr int32_t max_fixed_size_binary = std::numeric_limits<int32_t>::max() / 8;
+
+//! The maximum size in bytes of the storage that Arrow fills for the null values of a column
+/** Arrow stores a null value of a type with a fixed size with its full size.
+*/
+static constexpr int64_t max_null_bytes = std::numeric_limits<int32_t>::max();
+
+//! Returns a decimal type or nullptr with an exception if the precision or the scale is invalid
+/** The factory functions arrow::decimal128() and arrow::decimal256() can only be used with valid arguments.
+*/
+static std::shared_ptr<arrow::DataType> makeDecimalType(bool wide, int32_t precision, int32_t scale,
+        ExceptionSink* xsink) {
+    const char* name = wide ? "decimal256" : "decimal128";
+    int32_t max = wide ? arrow::Decimal256Type::kMaxPrecision : arrow::Decimal128Type::kMaxPrecision;
+    if (precision < 1 || precision > max) {
+        xsink->raiseException("ARROW-TYPE-ERROR", "invalid %s precision %d; expecting 1 - %d", name, precision, max);
+        return nullptr;
+    }
+    if (scale < -max || scale > max) {
+        xsink->raiseException("ARROW-TYPE-ERROR", "invalid %s scale %d; expecting %d - %d", name, scale, -max, max);
+        return nullptr;
+    }
+    auto result = wide ? arrow::Decimal256Type::Make(precision, scale) : arrow::Decimal128Type::Make(precision, scale);
+    if (!result.ok()) {
+        xsink->raiseException("ARROW-TYPE-ERROR", "invalid %s type: %s", name, result.status().ToString().c_str());
+        return nullptr;
+    }
+    return std::move(result).ValueUnsafe();
+}
+
+//! Returns a fixed-size binary type or nullptr with an exception if the size is invalid
+static std::shared_ptr<arrow::DataType> makeFixedSizeBinaryType(int32_t size, ExceptionSink* xsink) {
+    if (size < 0 || size > max_fixed_size_binary) {
+        xsink->raiseException("ARROW-TYPE-ERROR", "invalid fixed_size_binary size %d; expecting 0 - %d", size,
+            max_fixed_size_binary);
+        return nullptr;
+    }
+    auto result = arrow::FixedSizeBinaryType::Make(size);
+    if (!result.ok()) {
+        xsink->raiseException("ARROW-TYPE-ERROR", "invalid fixed_size_binary type: %s",
+            result.status().ToString().c_str());
+        return nullptr;
+    }
+    return std::move(result).ValueUnsafe();
+}
+
+//! Splits a type string into its name and its parameters
+/** @param type_name the type string, such as \c "timestamp[us]"
+    @param base the name of the type, such as \c "timestamp"
+    @param brackets the opening and the closing bracket of the parameters
+    @param params the text between the brackets
+    @param has_params set to true if there are brackets
+
+    @return true if \a type_name is \a base with or without parameters; false if it is another type, or, with an
+    exception, if the closing bracket is missing or is not the last character
+*/
+static bool splitTypeName(const std::string& type_name, const std::string& base, const char* brackets,
+        std::string& params, bool& has_params, ExceptionSink* xsink) {
+    if (type_name.compare(0, base.size(), base)) {
+        return false;
+    }
+    has_params = type_name.size() > base.size();
+    if (!has_params) {
+        return true;
+    }
+    if (type_name[base.size()] != brackets[0]) {
+        return false;
+    }
+    if (type_name.find(brackets[1]) != type_name.size() - 1) {
+        xsink->raiseException("ARROW-TYPE-ERROR", "malformed %s type: %s", base.c_str(), type_name.c_str());
+        return false;
+    }
+    params = type_name.substr(base.size() + 1, type_name.size() - base.size() - 2);
+    return true;
+}
+
+//! Converts a parameter of a type string to an integer; returns false with an exception if it is not a 32-bit integer
+static bool parseTypeInt(const std::string& param, const std::string& type_name, int32_t& value,
+        ExceptionSink* xsink) {
+    const char* start = param.c_str();
+    char* end;
+    errno = 0;
+    long long v = strtoll(start, &end, 10);
+    bool ok = end != start && !errno && v >= std::numeric_limits<int32_t>::min()
+        && v <= std::numeric_limits<int32_t>::max();
+    while (isspace(static_cast<unsigned char>(*end))) {
+        ++end;
+    }
+    if (!ok || end != start + param.size()) {
+        xsink->raiseException("ARROW-TYPE-ERROR", "invalid parameter '%s' in type '%s'; expecting a 32-bit integer",
+            start, type_name.c_str());
+        return false;
+    }
+    value = static_cast<int32_t>(v);
+    return true;
+}
+
+//! Converts the time unit of a type string; returns false with an exception if the type has no such unit
+static bool parseTypeUnit(const std::string& param, const std::string& type_name,
+        std::initializer_list<arrow::TimeUnit::type> units, arrow::TimeUnit::type& unit, ExceptionSink* xsink) {
+    for (arrow::TimeUnit::type u : units) {
+        if (param == arrowTimeUnitName(u)) {
+            unit = u;
+            return true;
+        }
+    }
+    xsink->raiseException("ARROW-TYPE-ERROR", "invalid time unit '%s' in type '%s'", param.c_str(),
+        type_name.c_str());
+    return false;
+}
+
+//! Returns the approximate size in bytes that Arrow fills for a null value of the type, at most max_null_bytes + 1
+static int64_t getNullSize(const arrow::DataType& type) {
+    // each factor is less than 2^32, so that no product or sum can overflow
+    int64_t size = 1;
+    switch (type.id()) {
+        case arrow::Type::FIXED_SIZE_BINARY:
+            size += static_cast<const arrow::FixedSizeBinaryType&>(type).byte_width();
+            break;
+        case arrow::Type::FIXED_SIZE_LIST: {
+            const auto& list_type = static_cast<const arrow::FixedSizeListType&>(type);
+            size += list_type.list_size() * getNullSize(*list_type.value_type());
+            break;
+        }
+        case arrow::Type::STRUCT:
+        // a schema read from IPC data can also have the following types; a null is stored in one child or in each of them
+        case arrow::Type::SPARSE_UNION:
+        case arrow::Type::DENSE_UNION:
+        case arrow::Type::RUN_END_ENCODED:
+            for (int i = 0; i < type.num_fields() && size <= max_null_bytes; ++i) {
+                size += getNullSize(*type.field(i)->type());
+            }
+            break;
+        case arrow::Type::EXTENSION:
+            return getNullSize(*static_cast<const arrow::ExtensionType&>(type).storage_type());
+        case arrow::Type::DECIMAL128:
+        case arrow::Type::DECIMAL256:
+            size = static_cast<const arrow::DecimalType&>(type).byte_width();
+            break;
+        default:
+            size = 8;
+            break;
+    }
+    return size > max_null_bytes ? max_null_bytes + 1 : size;
+}
+
+//! Appends a null value; null_bytes is the size of the null values of the column so far
+static bool appendNull(arrow::ArrayBuilder* builder, const arrow::DataType& type, const char* column, size_t row,
+        int64_t& null_bytes, ExceptionSink* xsink) {
+    null_bytes += getNullSize(type);
+    if (null_bytes > max_null_bytes) {
+        xsink->raiseException("ARROW-BUILD-ERROR", "the null values up to row %zu of column '%s' with type %s need "
+            "more than the maximum of " QLLD " bytes", row, column, type.ToString().c_str(),
+            static_cast<int64>(max_null_bytes));
+        return false;
+    }
+    auto status = builder->AppendNull();
+    if (!status.ok()) {
+        xsink->raiseException("ARROW-BUILD-ERROR",
+            "failed to append null: %s", status.ToString().c_str());
+        return false;
+    }
+    return true;
+}
+
+//! Converts a value to a decimal value with the scale of the column
+template<typename T>
+static bool getDecimalValue(const QoreValue val, const char* name, int32_t scale, T& dec_val, ExceptionSink* xsink) {
+    QoreStringValueHelper str(val);
+    int32_t out_precision, out_scale;
+    auto parse_status = T::FromString(std::string(str->c_str()), &dec_val, &out_precision, &out_scale);
+    if (!parse_status.ok()) {
+        xsink->raiseException("ARROW-TYPE-ERROR",
+            "failed to parse %s value '%s': %s", name, str->c_str(), parse_status.ToString().c_str());
+        return false;
+    }
+    // zero is the same with any scale
+    if (out_scale == scale || dec_val == T(0)) {
+        return true;
+    }
+    // Rescale() can only be used with a difference that is not greater than the maximum scale
+    int64_t diff = static_cast<int64_t>(scale) - out_scale;
+    if (diff < -T::kMaxScale || diff > T::kMaxScale) {
+        xsink->raiseException("ARROW-TYPE-ERROR",
+            "failed to rescale %s value '%s' from scale %d to %d", name, str->c_str(), out_scale, scale);
+        return false;
+    }
+    auto rescale_result = dec_val.Rescale(out_scale, scale);
+    if (!rescale_result.ok()) {
+        xsink->raiseException("ARROW-TYPE-ERROR",
+            "failed to rescale %s value: %s", name, rescale_result.status().ToString().c_str());
+        return false;
+    }
+    dec_val = std::move(rescale_result).ValueUnsafe();
+    return true;
 }
 
 #ifdef QORE_GRPC_HAVE_COLUMNAR_RESULT_V2
@@ -512,13 +715,15 @@ static std::shared_ptr<arrow::DataType> columnarDescriptorToArrowType(
         case QoreColumnarTypeKind::Float:
             return arrow::float64();
         case QoreColumnarTypeKind::Number:
-            return arrow::decimal128(desc.precision > 0 ? desc.precision : 38, desc.precision > 0 ? desc.scale : 10);
+            return makeDecimalType(false, desc.precision > 0 ? desc.precision : 38,
+                desc.precision > 0 ? desc.scale : 10, xsink);
         case QoreColumnarTypeKind::String:
             return arrow::utf8();
         case QoreColumnarTypeKind::Decimal128:
-            return arrow::decimal128(desc.precision > 0 ? desc.precision : 38, desc.scale);
+            return makeDecimalType(false, desc.precision > 0 ? desc.precision : 38,
+                desc.scale, xsink);
         case QoreColumnarTypeKind::Binary:
-            return desc.fixed_size > 0 ? arrow::fixed_size_binary(desc.fixed_size) : arrow::binary();
+            return desc.fixed_size > 0 ? makeFixedSizeBinaryType(desc.fixed_size, xsink) : arrow::binary();
         case QoreColumnarTypeKind::List: {
             auto child = desc.children.empty()
                 ? arrow::field("item", arrow::utf8(), true)
@@ -585,7 +790,8 @@ static std::shared_ptr<arrow::DataType> columnarDescriptorToArrowType(
         case QoreColumnarColumnType::Float:
             return arrow::float64();
         case QoreColumnarColumnType::Number:
-            return arrow::decimal128(desc.precision > 0 ? desc.precision : 38, desc.precision > 0 ? desc.scale : 10);
+            return makeDecimalType(false, desc.precision > 0 ? desc.precision : 38,
+                desc.precision > 0 ? desc.scale : 10, xsink);
         case QoreColumnarColumnType::String:
             return arrow::utf8();
         case QoreColumnarColumnType::Date:
@@ -1104,15 +1310,9 @@ static bool getColumnNode(QoreCheckedValueHolder& holder, const QoreValue val, c
 
 bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
         const std::shared_ptr<arrow::DataType>& type, QoreValue val, const char* column, size_t row,
-        ExceptionSink* xsink) {
+        int64_t& null_bytes, ExceptionSink* xsink) {
     if (val.isNothing() || val.isNull()) {
-        auto status = builder->AppendNull();
-        if (!status.ok()) {
-            xsink->raiseException("ARROW-BUILD-ERROR",
-                "failed to append null: %s", status.ToString().c_str());
-            return false;
-        }
-        return true;
+        return appendNull(builder, *type, column, row, null_bytes, xsink);
     }
 
     // this function calls itself for the values of nested types
@@ -1206,7 +1406,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 status = static_cast<arrow::BinaryBuilder*>(builder)->Append(
                     static_cast<const uint8_t*>(bin->getPtr()), bin->size());
             } else {
-                status = builder->AppendNull();
+                return appendNull(builder, *type, column, row, null_bytes, xsink);
             }
             break;
         }
@@ -1219,7 +1419,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 status = static_cast<arrow::LargeBinaryBuilder*>(builder)->Append(
                     static_cast<const uint8_t*>(bin->getPtr()), bin->size());
             } else {
-                status = builder->AppendNull();
+                return appendNull(builder, *type, column, row, null_bytes, xsink);
             }
             break;
         }
@@ -1230,7 +1430,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             }
             if (bin) {
                 auto fsb_type = std::static_pointer_cast<arrow::FixedSizeBinaryType>(type);
-                if ((int)bin->size() != fsb_type->byte_width()) {
+                if (bin->size() != static_cast<size_t>(fsb_type->byte_width())) {
                     xsink->raiseException("ARROW-TYPE-ERROR",
                         "fixed_size_binary expects %d bytes, got %d",
                         fsb_type->byte_width(), (int)bin->size());
@@ -1239,7 +1439,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 status = static_cast<arrow::FixedSizeBinaryBuilder*>(builder)->Append(
                     static_cast<const uint8_t*>(bin->getPtr()));
             } else {
-                status = builder->AppendNull();
+                return appendNull(builder, *type, column, row, null_bytes, xsink);
             }
             break;
         }
@@ -1262,7 +1462,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 int32_t days = (int32_t)(epoch / 86400);
                 status = static_cast<arrow::Date32Builder*>(builder)->Append(days);
             } else {
-                status = builder->AppendNull();
+                return appendNull(builder, *type, column, row, null_bytes, xsink);
             }
             break;
         }
@@ -1283,7 +1483,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 int64_t ms = static_cast<int64_t>(epoch) * 1000;
                 status = static_cast<arrow::Date64Builder*>(builder)->Append(ms);
             } else {
-                status = builder->AppendNull();
+                return appendNull(builder, *type, column, row, null_bytes, xsink);
             }
             break;
         }
@@ -1314,7 +1514,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 }
                 status = static_cast<arrow::TimestampBuilder*>(builder)->Append(ts_val);
             } else {
-                status = builder->AppendNull();
+                return appendNull(builder, *type, column, row, null_bytes, xsink);
             }
             break;
         }
@@ -1338,7 +1538,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 }
                 status = static_cast<arrow::Time32Builder*>(builder)->Append(tv);
             } else {
-                status = builder->AppendNull();
+                return appendNull(builder, *type, column, row, null_bytes, xsink);
             }
             break;
         }
@@ -1360,7 +1560,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 }
                 status = static_cast<arrow::Time64Builder*>(builder)->Append(tv);
             } else {
-                status = builder->AppendNull();
+                return appendNull(builder, *type, column, row, null_bytes, xsink);
             }
             break;
         }
@@ -1391,60 +1591,25 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 }
                 status = static_cast<arrow::DurationBuilder*>(builder)->Append(dv);
             } else {
-                status = builder->AppendNull();
+                return appendNull(builder, *type, column, row, null_bytes, xsink);
             }
             break;
         }
 
         case arrow::Type::DECIMAL128: {
-            auto dec_type = std::static_pointer_cast<arrow::Decimal128Type>(type);
-            QoreStringValueHelper str(val);
             arrow::Decimal128 dec_val;
-            int32_t out_precision, out_scale;
-            auto parse_status = arrow::Decimal128::FromString(
-                std::string(str->c_str()), &dec_val, &out_precision, &out_scale);
-            if (!parse_status.ok()) {
-                xsink->raiseException("ARROW-TYPE-ERROR",
-                    "failed to parse decimal128 value '%s': %s",
-                    str->c_str(), parse_status.ToString().c_str());
+            if (!getDecimalValue(val, "decimal128", static_cast<const arrow::DecimalType&>(*type).scale(), dec_val,
+                    xsink)) {
                 return false;
-            }
-            // Rescale to target scale if needed
-            if (out_scale != dec_type->scale()) {
-                auto rescale_result = dec_val.Rescale(out_scale, dec_type->scale());
-                if (!rescale_result.ok()) {
-                    xsink->raiseException("ARROW-TYPE-ERROR",
-                        "failed to rescale decimal128 value: %s",
-                        rescale_result.status().ToString().c_str());
-                    return false;
-                }
-                dec_val = std::move(rescale_result).ValueUnsafe();
             }
             status = static_cast<arrow::Decimal128Builder*>(builder)->Append(dec_val);
             break;
         }
         case arrow::Type::DECIMAL256: {
-            auto dec_type = std::static_pointer_cast<arrow::Decimal256Type>(type);
-            QoreStringValueHelper str(val);
             arrow::Decimal256 dec_val;
-            int32_t out_precision, out_scale;
-            auto parse_status = arrow::Decimal256::FromString(
-                std::string(str->c_str()), &dec_val, &out_precision, &out_scale);
-            if (!parse_status.ok()) {
-                xsink->raiseException("ARROW-TYPE-ERROR",
-                    "failed to parse decimal256 value '%s': %s",
-                    str->c_str(), parse_status.ToString().c_str());
+            if (!getDecimalValue(val, "decimal256", static_cast<const arrow::DecimalType&>(*type).scale(), dec_val,
+                    xsink)) {
                 return false;
-            }
-            if (out_scale != dec_type->scale()) {
-                auto rescale_result = dec_val.Rescale(out_scale, dec_type->scale());
-                if (!rescale_result.ok()) {
-                    xsink->raiseException("ARROW-TYPE-ERROR",
-                        "failed to rescale decimal256 value: %s",
-                        rescale_result.status().ToString().c_str());
-                    return false;
-                }
-                dec_val = std::move(rescale_result).ValueUnsafe();
             }
             status = static_cast<arrow::Decimal256Builder*>(builder)->Append(dec_val);
             break;
@@ -1475,7 +1640,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 auto child_field = struct_type->field(i);
                 QoreValue child_val = hash->getKeyValue(child_field->name().c_str());
                 if (!appendToBuilder(struct_builder->child_builder(i).get(),
-                        child_field->type(), child_val, column, row, xsink)) {
+                        child_field->type(), child_val, column, row, null_bytes, xsink)) {
                     return false;
                 }
             }
@@ -1502,7 +1667,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                     return false;
                 }
                 if (!appendToBuilder(value_builder, list_type->value_type(),
-                        qlist->retrieveEntry(i), column, row, xsink)) {
+                        qlist->retrieveEntry(i), column, row, null_bytes, xsink)) {
                     return false;
                 }
             }
@@ -1529,7 +1694,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                     return false;
                 }
                 if (!appendToBuilder(value_builder, list_type->value_type(),
-                        qlist->retrieveEntry(i), column, row, xsink)) {
+                        qlist->retrieveEntry(i), column, row, null_bytes, xsink)) {
                     return false;
                 }
             }
@@ -1544,7 +1709,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             if (!qlist) {
                 return false;
             }
-            if (static_cast<int32_t>(qlist->size()) != list_type->list_size()) {
+            if (qlist->size() != static_cast<size_t>(list_type->list_size())) {
                 xsink->raiseException("ARROW-TYPE-ERROR",
                     "fixed_size_list expects %d elements, got %d",
                     list_type->list_size(), static_cast<int>(qlist->size()));
@@ -1562,7 +1727,7 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                     return false;
                 }
                 if (!appendToBuilder(value_builder, list_type->value_type(),
-                        qlist->retrieveEntry(i), column, row, xsink)) {
+                        qlist->retrieveEntry(i), column, row, null_bytes, xsink)) {
                     return false;
                 }
             }
@@ -1594,10 +1759,10 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 // Map keys are always strings from Qore hash keys
                 SimpleRefHolder<QoreStringNode> key_str(new QoreStringNode(hi.getKey()));
                 QoreValue key_qv(*key_str);
-                if (!appendToBuilder(key_builder, map_type->key_type(), key_qv, column, row, xsink)) {
+                if (!appendToBuilder(key_builder, map_type->key_type(), key_qv, column, row, null_bytes, xsink)) {
                     return false;
                 }
-                if (!appendToBuilder(item_builder, map_type->item_type(), hi.get(), column, row, xsink)) {
+                if (!appendToBuilder(item_builder, map_type->item_type(), hi.get(), column, row, null_bytes, xsink)) {
                     return false;
                 }
                 ++map_index;
@@ -1640,11 +1805,12 @@ std::shared_ptr<arrow::Array> QoreArrowHelper::listToArray(
         return nullptr;
     }
 
+    int64_t null_bytes = 0;
     for (size_t i = 0; i < list->size(); ++i) {
         if (!(i & 0xff) && i > 0 && qore_check_cancel(xsink)) {
             return nullptr;
         }
-        if (!appendToBuilder(builder.get(), type, list->retrieveEntry(i), column, i, xsink)) {
+        if (!appendToBuilder(builder.get(), type, list->retrieveEntry(i), column, i, null_bytes, xsink)) {
             return nullptr;
         }
     }
@@ -2169,158 +2335,106 @@ std::shared_ptr<arrow::DataType> QoreArrowHelper::parseTypeName(const std::strin
         return arrow::null();
     }
 
+    // the text between the brackets of a type with parameters
+    std::string params;
+    bool has_params = false;
+    int32_t size = 0;
+    arrow::TimeUnit::type unit = arrow::TimeUnit::MICRO;
+
     // Timestamp types: timestamp[s], timestamp[ms], timestamp[us], timestamp[ns],
     // timestamp[us, tz=UTC], etc.
-    if (type_name.substr(0, 9) == "timestamp") {
-        auto bracket = type_name.find('[');
-        if (bracket != std::string::npos) {
-            auto end = type_name.find(']');
-            if (end == std::string::npos) {
+    if (splitTypeName(type_name, "timestamp", "[]", params, has_params, xsink)) {
+        if (!has_params) {
+            return arrow::timestamp(arrow::TimeUnit::MICRO);
+        }
+        std::string tz;
+        auto comma = params.find(',');
+        if (comma != std::string::npos) {
+            auto tz_pos = params.find_first_not_of(' ', comma + 1);
+            if (tz_pos == std::string::npos || params.compare(tz_pos, 3, "tz=")) {
                 xsink->raiseException("ARROW-TYPE-ERROR",
                     "malformed timestamp type: %s", type_name.c_str());
                 return nullptr;
             }
-            std::string params = type_name.substr(bracket + 1, end - bracket - 1);
-            arrow::TimeUnit::type unit = arrow::TimeUnit::MICRO;
-            std::string tz;
-
-            // Parse unit
-            if (params.substr(0, 2) == "ns") {
-                unit = arrow::TimeUnit::NANO;
-            } else if (params.substr(0, 2) == "us") {
-                unit = arrow::TimeUnit::MICRO;
-            } else if (params.substr(0, 2) == "ms") {
-                unit = arrow::TimeUnit::MILLI;
-            } else if (params.substr(0, 1) == "s") {
-                unit = arrow::TimeUnit::SECOND;
-            }
-
-            // Parse timezone
-            auto tz_pos = params.find("tz=");
-            if (tz_pos != std::string::npos) {
-                tz = params.substr(tz_pos + 3);
-            }
-
-            return arrow::timestamp(unit, tz);
+            tz = params.substr(tz_pos + 3);
+            params.resize(comma);
         }
-        return arrow::timestamp(arrow::TimeUnit::MICRO);
+        return parseTypeUnit(params, type_name, {arrow::TimeUnit::SECOND, arrow::TimeUnit::MILLI,
+            arrow::TimeUnit::MICRO, arrow::TimeUnit::NANO}, unit, xsink) ? arrow::timestamp(unit, tz) : nullptr;
+    }
+    if (*xsink) {
+        return nullptr;
     }
 
     // Time types: time32[s], time32[ms], time64[us], time64[ns]
-    if (type_name.substr(0, 6) == "time32") {
-        auto bracket = type_name.find('[');
-        if (bracket != std::string::npos) {
-            auto end = type_name.find(']');
-            if (end == std::string::npos) {
-                xsink->raiseException("ARROW-TYPE-ERROR",
-                    "malformed time32 type: %s", type_name.c_str());
-                return nullptr;
-            }
-            std::string unit_str = type_name.substr(bracket + 1, end - bracket - 1);
-            if (unit_str == "s") {
-                return arrow::time32(arrow::TimeUnit::SECOND);
-            }
+    if (splitTypeName(type_name, "time32", "[]", params, has_params, xsink)) {
+        if (!has_params) {
             return arrow::time32(arrow::TimeUnit::MILLI);
         }
-        return arrow::time32(arrow::TimeUnit::MILLI);
+        return parseTypeUnit(params, type_name, {arrow::TimeUnit::SECOND, arrow::TimeUnit::MILLI}, unit, xsink)
+            ? arrow::time32(unit) : nullptr;
     }
-    if (type_name.substr(0, 6) == "time64") {
-        auto bracket = type_name.find('[');
-        if (bracket != std::string::npos) {
-            auto end = type_name.find(']');
-            if (end == std::string::npos) {
-                xsink->raiseException("ARROW-TYPE-ERROR",
-                    "malformed time64 type: %s", type_name.c_str());
-                return nullptr;
-            }
-            std::string unit_str = type_name.substr(bracket + 1, end - bracket - 1);
-            if (unit_str == "ns") {
-                return arrow::time64(arrow::TimeUnit::NANO);
-            }
+    if (*xsink) {
+        return nullptr;
+    }
+    if (splitTypeName(type_name, "time64", "[]", params, has_params, xsink)) {
+        if (!has_params) {
             return arrow::time64(arrow::TimeUnit::MICRO);
         }
-        return arrow::time64(arrow::TimeUnit::MICRO);
+        return parseTypeUnit(params, type_name, {arrow::TimeUnit::MICRO, arrow::TimeUnit::NANO}, unit, xsink)
+            ? arrow::time64(unit) : nullptr;
+    }
+    if (*xsink) {
+        return nullptr;
     }
 
     // Duration types: duration[s], duration[ms], duration[us], duration[ns]
-    if (type_name.substr(0, 8) == "duration") {
-        auto bracket = type_name.find('[');
-        if (bracket != std::string::npos) {
-            auto end = type_name.find(']');
-            if (end == std::string::npos) {
-                xsink->raiseException("ARROW-TYPE-ERROR",
-                    "malformed duration type: %s", type_name.c_str());
-                return nullptr;
-            }
-            std::string unit_str = type_name.substr(bracket + 1, end - bracket - 1);
-            if (unit_str == "s") {
-                return arrow::duration(arrow::TimeUnit::SECOND);
-            }
-            if (unit_str == "ms") {
-                return arrow::duration(arrow::TimeUnit::MILLI);
-            }
-            if (unit_str == "ns") {
-                return arrow::duration(arrow::TimeUnit::NANO);
-            }
+    if (splitTypeName(type_name, "duration", "[]", params, has_params, xsink)) {
+        if (!has_params) {
             return arrow::duration(arrow::TimeUnit::MICRO);
         }
-        return arrow::duration(arrow::TimeUnit::MICRO);
+        return parseTypeUnit(params, type_name, {arrow::TimeUnit::SECOND, arrow::TimeUnit::MILLI,
+            arrow::TimeUnit::MICRO, arrow::TimeUnit::NANO}, unit, xsink) ? arrow::duration(unit) : nullptr;
+    }
+    if (*xsink) {
+        return nullptr;
     }
 
     // Decimal types: decimal128(38, 10), decimal256(76, 20)
-    if (type_name.substr(0, 10) == "decimal128") {
-        auto paren = type_name.find('(');
-        if (paren != std::string::npos) {
-            try {
-                auto end = type_name.find(')');
-                std::string params = type_name.substr(paren + 1, end - paren - 1);
-                auto comma = params.find(',');
-                int precision = std::stoi(params.substr(0, comma));
-                int scale = std::stoi(params.substr(comma + 1));
-                return arrow::decimal128(precision, scale);
-            } catch (const std::exception& e) {
+    for (bool wide : {false, true}) {
+        const char* base = wide ? "decimal256" : "decimal128";
+        if (splitTypeName(type_name, base, "()", params, has_params, xsink)) {
+            if (!has_params) {
+                return wide ? makeDecimalType(true, 76, 20, xsink) : makeDecimalType(false, 38, 10, xsink);
+            }
+            auto comma = params.find(',');
+            if (comma == std::string::npos) {
                 xsink->raiseException("ARROW-TYPE-ERROR",
-                    "invalid decimal128 type format '%s': %s", type_name.c_str(), e.what());
+                    "malformed %s type: %s; expecting a precision and a scale", base, type_name.c_str());
                 return nullptr;
             }
-        }
-        return arrow::decimal128(38, 10);
-    }
-    if (type_name.substr(0, 10) == "decimal256") {
-        auto paren = type_name.find('(');
-        if (paren != std::string::npos) {
-            try {
-                auto end = type_name.find(')');
-                std::string params = type_name.substr(paren + 1, end - paren - 1);
-                auto comma = params.find(',');
-                int precision = std::stoi(params.substr(0, comma));
-                int scale = std::stoi(params.substr(comma + 1));
-                return arrow::decimal256(precision, scale);
-            } catch (const std::exception& e) {
-                xsink->raiseException("ARROW-TYPE-ERROR",
-                    "invalid decimal256 type format '%s': %s", type_name.c_str(), e.what());
+            int32_t precision, scale;
+            if (!parseTypeInt(params.substr(0, comma), type_name, precision, xsink)
+                || !parseTypeInt(params.substr(comma + 1), type_name, scale, xsink)) {
                 return nullptr;
             }
+            return makeDecimalType(wide, precision, scale, xsink);
         }
-        return arrow::decimal256(76, 20);
+        if (*xsink) {
+            return nullptr;
+        }
     }
 
     // Fixed-size binary: fixed_size_binary[N]
-    if (type_name.substr(0, 17) == "fixed_size_binary") {
-        auto bracket = type_name.find('[');
-        if (bracket != std::string::npos) {
-            try {
-                auto end = type_name.find(']');
-                int size = std::stoi(type_name.substr(bracket + 1, end - bracket - 1));
-                return arrow::fixed_size_binary(size);
-            } catch (const std::exception& e) {
-                xsink->raiseException("ARROW-TYPE-ERROR",
-                    "invalid fixed_size_binary type format '%s': %s", type_name.c_str(), e.what());
-                return nullptr;
-            }
+    if (splitTypeName(type_name, "fixed_size_binary", "[]", params, has_params, xsink)) {
+        if (!has_params) {
+            xsink->raiseException("ARROW-TYPE-ERROR",
+                "fixed_size_binary requires a size: fixed_size_binary[N]");
+            return nullptr;
         }
-        xsink->raiseException("ARROW-TYPE-ERROR",
-            "fixed_size_binary requires a size: fixed_size_binary[N]");
+        return parseTypeInt(params, type_name, size, xsink) ? makeFixedSizeBinaryType(size, xsink) : nullptr;
+    }
+    if (*xsink) {
         return nullptr;
     }
 
@@ -2336,21 +2450,23 @@ std::shared_ptr<arrow::DataType> QoreArrowHelper::parseTypeName(const std::strin
     if (type_name == "large_list") {
         return arrow::large_list(arrow::utf8());
     }
-    if (type_name.substr(0, 15) == "fixed_size_list") {
-        auto bracket = type_name.find('[');
-        if (bracket != std::string::npos) {
-            try {
-                auto end = type_name.find(']');
-                int size = std::stoi(type_name.substr(bracket + 1, end - bracket - 1));
-                return arrow::fixed_size_list(arrow::field("item", arrow::utf8(), true), size);
-            } catch (const std::exception& e) {
-                xsink->raiseException("ARROW-TYPE-ERROR",
-                    "invalid fixed_size_list type format '%s': %s", type_name.c_str(), e.what());
-                return nullptr;
-            }
+    if (splitTypeName(type_name, "fixed_size_list", "[]", params, has_params, xsink)) {
+        if (!has_params) {
+            xsink->raiseException("ARROW-TYPE-ERROR",
+                "fixed_size_list requires a size: fixed_size_list[N]");
+            return nullptr;
         }
-        xsink->raiseException("ARROW-TYPE-ERROR",
-            "fixed_size_list requires a size: fixed_size_list[N]");
+        if (!parseTypeInt(params, type_name, size, xsink)) {
+            return nullptr;
+        }
+        if (size < 0) {
+            xsink->raiseException("ARROW-TYPE-ERROR", "invalid fixed_size_list size %d; expecting 0 - %d", size,
+                std::numeric_limits<int32_t>::max());
+            return nullptr;
+        }
+        return arrow::fixed_size_list(arrow::field("item", arrow::utf8(), true), size);
+    }
+    if (*xsink) {
         return nullptr;
     }
 

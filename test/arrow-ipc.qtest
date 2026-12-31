@@ -106,6 +106,10 @@ public class ArrowIpcTest inherits QUnit::Test {
         addTestCase("negative column index", \testNegativeColumnIndex());
         addTestCase("invalid type name", \testInvalidTypeName());
         addTestCase("invalid record batch IPC", \testInvalidRecordBatchIpc());
+        addTestCase("parameters of column types", \testTypeParameters());
+        addTestCase("limits of column types", \testTypeLimits());
+        addTestCase("scales of decimal values", \testDecimalScales());
+        addTestCase("size of null values", \testNullValueSize());
         addTestCase("kinds of field definitions", \testFieldDefinitionKinds());
         addTestCase("depth of field definitions", \testFieldDefinitionDepth());
         addTestCase("kinds of columns", \testColumnKinds());
@@ -1299,6 +1303,115 @@ public class ArrowIpcTest inherits QUnit::Test {
         });
     }
 
+    testTypeParameters() {
+        # the valid forms, and the type string that the schema returns
+        foreach list<string> pair in ((
+            ("timestamp", "timestamp[us]"),
+            ("timestamp[s]", "timestamp[s]"),
+            ("timestamp[ns,tz=UTC]", "timestamp[ns, tz=UTC]"),
+            ("timestamp[ms, tz=+01:00]", "timestamp[ms, tz=+01:00]"),
+            ("time32", "time32[ms]"),
+            ("time64", "time64[us]"),
+            ("duration", "duration[us]"),
+            ("decimal128", "decimal128(38, 10)"),
+            ("decimal256", "decimal256(76, 20)"),
+            ("decimal128(18,4)", "decimal128(18, 4)"),
+            ("decimal128( 18 , 4 )", "decimal128(18, 4)"),
+        )) {
+            ArrowSchema schema(({"name": "c", "type": pair[0]},));
+            assertEq(pair[1], schema.info().fields[0].type, pair[0]);
+        }
+
+        # units that the type does not have
+        foreach string type in ("timestamp[]", "timestamp[m]", "timestamp[usec]", "time32[us]", "time32[ns]",
+                "time64[s]", "time64[ms]", "duration[]", "duration[min]") {
+            checkTypeError(type, "invalid time unit");
+        }
+
+        # missing brackets, text after the closing bracket, and other forms that are not complete
+        foreach string type in ("timestamp[us", "timestamp[us]x", "timestamp[us, UTC]", "timestamp[us,]", "time32[ms",
+                "time64[us] ", "duration[s]]", "decimal128(18, 2", "decimal128(18, 2)x", "decimal256(18)",
+                "fixed_size_binary[4", "fixed_size_binary[4]x", "fixed_size_list[2]]") {
+            checkTypeError(type, "malformed");
+        }
+
+        # numbers that are not 32-bit integers
+        foreach string type in ("decimal128(, 2)", "decimal128(18, )", "decimal128(18.5, 2)", "decimal256(18, 2, 1)",
+                "decimal128(4294967314, 2)", "fixed_size_binary[]", "fixed_size_binary[4x]",
+                "fixed_size_binary[4294967300]", "fixed_size_list[two]", "fixed_size_list[99999999999999999999]") {
+            checkTypeError(type, "invalid parameter");
+        }
+
+        # other names
+        foreach string type in ("timestamps", "time32x[ms]", "decimal128[18, 2]", "fixed_size_binary(4)") {
+            checkTypeError(type, "unknown Arrow type name");
+        }
+        foreach string type in ("fixed_size_binary", "fixed_size_list") {
+            checkTypeError(type, "requires a size");
+        }
+    }
+
+    testTypeLimits() {
+        foreach string type in ("decimal128(1, 0)", "decimal128(38, 38)", "decimal128(38, -38)", "decimal256(1, 0)",
+                "decimal256(76, 76)", "decimal256(76, -76)", "fixed_size_binary[1]", "fixed_size_binary[268435455]",
+                "fixed_size_list[1]", "fixed_size_list[2147483647]") {
+            ArrowSchema schema(({"name": "c", "type": type},));
+            assertEq(type, schema.info().fields[0].type, type);
+        }
+
+        foreach string type in ("decimal128(0, 0)", "decimal128(-1, 0)", "decimal128(39, 0)", "decimal256(0, 0)",
+                "decimal256(77, 0)") {
+            checkTypeError(type, "invalid decimal[0-9]+ precision");
+        }
+        foreach string type in ("decimal128(38, 39)", "decimal128(38, -39)", "decimal256(76, 77)",
+                "decimal256(76, -77)") {
+            checkTypeError(type, "invalid decimal[0-9]+ scale");
+        }
+        foreach string type in ("fixed_size_binary[-1]", "fixed_size_binary[268435456]") {
+            checkTypeError(type, "invalid fixed_size_binary size");
+        }
+        checkTypeError("fixed_size_list[-1]", "invalid fixed_size_list size");
+    }
+
+    testDecimalScales() {
+        foreach string type in ("decimal128(38, 2)", "decimal256(76, 2)") {
+            ArrowSchema schema(({"name": "c", "type": type},));
+            ArrowRecordBatch batch(schema, {"c": ("12.50", "0.00", 7)});
+            list<auto> column = batch.column("c");
+            assertEq(12.5n, column[0], type);
+            assertEq(0n, column[1], type);
+            assertEq(7n, column[2], type);
+            # more digits after the decimal point than the column has
+            assertThrows("ARROW-TYPE-ERROR", "failed to rescale", sub () {
+                ArrowRecordBatch bad(schema, {"c": ("1.234",)});
+            }, NOTHING, type);
+        }
+    }
+
+    testNullValueSize() {
+        # null values are stored with the size of the type
+        {
+            ArrowSchema schema((
+                {"name": "a", "type": "fixed_size_binary[4]"},
+                {"name": "b", "type": "fixed_size_list[3]", "children": ({"name": "item", "type": "int32"},)},
+            ));
+            ArrowRecordBatch batch(schema, {"a": (NOTHING, <01020304>), "b": ((1, 2, 3), NOTHING)});
+            assertEq((NOTHING, <01020304>), batch.column("a"));
+            assertEq(((1, 2, 3), NOTHING), batch.column("b"));
+        }
+
+        # a null value that would need more than the maximum is refused before anything is stored
+        hash<auto> item = {"name": "item", "type": "fixed_size_list[2147483647]"};
+        assertThrows("ARROW-BUILD-ERROR", "row 0 of column 'c'.*need more than the maximum", sub () {
+            ArrowSchema schema(({"name": "c", "type": "fixed_size_list[2147483647]"},));
+            ArrowRecordBatch batch(schema, {"c": (NOTHING,)});
+        });
+        assertThrows("ARROW-BUILD-ERROR", "row 0 of column 'c'.*need more than the maximum", sub () {
+            ArrowSchema schema(({"name": "c", "type": "struct", "children": (item,)},));
+            ArrowRecordBatch batch(schema, {"c": (NOTHING,)});
+        });
+    }
+
     testFieldDefinitionKinds() {
         assertThrows("ARROW-SCHEMA-ERROR", "field definition 1 must be a hash", sub () {
             ArrowSchema schema(({"name": "a", "type": "int32"}, "a longer string"));
@@ -1404,6 +1517,13 @@ public class ArrowIpcTest inherits QUnit::Test {
     }
 
     # --- Helpers ---
+
+    # Checks the exception for a type string
+    private checkTypeError(string type, string expected) {
+        assertThrows("ARROW-TYPE-ERROR", expected, sub () {
+            ArrowSchema schema(({"name": "c", "type": type},));
+        }, NOTHING, type);
+    }
 
     # Checks the exception for a value in the second row of a column that cannot take it
     private checkValueError(string type, auto value, string expected, *list<auto> children) {

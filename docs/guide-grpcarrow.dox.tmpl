@@ -72,6 +72,18 @@
     |\c "large_list"|One child named \c "item"|\c list
     |\c "map"|Two children: \c "key" and \c "value"|\c hash
 
+    <b>Parameters of types</b>:
+    |!Type|!Parameters
+    |\c "decimal128(P, S)"|P from 1 to 38, S from -38 to 38; without parameters: \c "decimal128(38, 10)"
+    |\c "decimal256(P, S)"|P from 1 to 76, S from -76 to 76; without parameters: \c "decimal256(76, 20)"
+    |\c "fixed_size_binary[N]"|N from 0 to 268435455
+    |\c "fixed_size_list[N]"|N from 0 to 2147483647
+    |\c "timestamp", \c "time64", \c "duration"|the unit \c us without parameters
+    |\c "time32"|the unit \c ms without parameters
+
+    A type string with other parameters, with a unit that the type does not have, or with text after the closing
+    bracket raises an \c ARROW-TYPE-ERROR exception.
+
     @section grpcarrowvalues Values of Columns
 
     The values given for a column are converted to the Arrow type of the column; \c NOTHING and \c NULL are stored as
@@ -88,6 +100,10 @@
 
     A value of another type raises an \c ARROW-TYPE-ERROR exception that gives the column, the row (the first row is
     0), the type expected and the type found.  Strings are not converted to dates or binary values.
+
+    A null value of a type with a fixed size, such as \c "fixed_size_list[N]", takes as much memory as another value;
+    a null value of a type without a fixed size counts as 8 bytes.
+    If the null values of a column would need more than 2147483647 bytes, an \c ARROW-BUILD-ERROR exception is raised.
 
     @section grpcarrowworkflow Arrow Flight Workflow
 
