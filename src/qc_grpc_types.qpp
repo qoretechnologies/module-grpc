@@ -225,7 +225,7 @@ hashdecl Qore::Grpc::GrpcChannelOptions {
     /** Used by @ref Grpc::ArrowFlightClient "ArrowFlightClient" for the streams that it returns; see
         @ref grpcarrowlimits
 
-        @since %grpc 1.0.2
+        @since %grpc 1.1.1
     */
     *hash<Qore::Grpc::ArrowReadOptions> arrow_read_options;
 

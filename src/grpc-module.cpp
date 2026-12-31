@@ -39,7 +39,7 @@ QoreNamespace GrpcNs("Qore::Grpc");
 
 extern "C" DLLEXPORT void grpc_qore_module_desc(QoreModuleInfo& mod_info) {
     mod_info.name = "grpc";
-    mod_info.version = "1.0.1";
+    mod_info.version = PACKAGE_VERSION;
     mod_info.desc = "Qore gRPC module providing Arrow IPC/schema support and gRPC types";
     mod_info.author = "Qore Technologies, s.r.o.";
     mod_info.url = "https://github.com/qoretechnologies/module-grpc";

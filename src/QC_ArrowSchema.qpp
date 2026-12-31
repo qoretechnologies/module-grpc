@@ -86,7 +86,7 @@ hashdecl Qore::Grpc::ArrowIpcData {
 //! Limits for reading a record batch from binary data
 /** The default limits apply when no options are given; see @ref grpcarrowlimits
 
-    @since %grpc 1.0.2
+    @since %grpc 1.1.1
 */
 hashdecl Qore::Grpc::ArrowReadOptions {
     //! The maximum size in bytes of the uncompressed data of a batch; missing means 1 GiB; <= 0 means no limit
