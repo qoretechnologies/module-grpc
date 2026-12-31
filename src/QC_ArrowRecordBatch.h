@@ -30,16 +30,22 @@
 #include <qore/Qore.h>
 #include <arrow/record_batch.h>
 
+#include "QoreArrowHelper.h"
+
 #include <memory>
 
 //! Private data holder for the ArrowRecordBatch QPP class
 class QoreArrowRecordBatchHolder : public AbstractPrivateData {
 public:
-    DLLLOCAL QoreArrowRecordBatchHolder(std::shared_ptr<arrow::RecordBatch> b)
-        : batch(std::move(b)) {
+    //! Creates the holder; a batch that was not read from binary data has no limit for its converted values
+    DLLLOCAL QoreArrowRecordBatchHolder(std::shared_ptr<arrow::RecordBatch> b,
+            int64_t max_converted_size = QoreArrowBudget::unlimited)
+        : batch(std::move(b)), max_converted_size(max_converted_size) {
     }
 
     std::shared_ptr<arrow::RecordBatch> batch;
+    //! The maximum size of the values that one call converts
+    const int64_t max_converted_size;
 };
 
 #endif // _QORE_QC_ARROWRECORDBATCH_H

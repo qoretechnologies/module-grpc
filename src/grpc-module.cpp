@@ -68,6 +68,7 @@ const TypedHashDecl* hashdeclGrpcMethodInfo = nullptr;
 const TypedHashDecl* hashdeclArrowFieldInfo = nullptr;
 const TypedHashDecl* hashdeclArrowSchemaInfo = nullptr;
 const TypedHashDecl* hashdeclArrowIpcData = nullptr;
+const TypedHashDecl* hashdeclArrowReadOptions = nullptr;
 
 static void grpc_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) {
     // Initialize gRPC constants (GRPC_STATUS_* etc., defined in qc_grpc_types.qpp)
@@ -79,6 +80,8 @@ static void grpc_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) {
     hashdeclGrpcCallOptions = init_hashdecl_GrpcCallOptions(GrpcNs);
     hashdeclGrpcCallResult = init_hashdecl_GrpcCallResult(GrpcNs);
     hashdeclGrpcSslOptions = init_hashdecl_GrpcSslOptions(GrpcNs);
+    // used by GrpcChannelOptions
+    hashdeclArrowReadOptions = init_hashdecl_ArrowReadOptions(GrpcNs);
     hashdeclGrpcChannelOptions = init_hashdecl_GrpcChannelOptions(GrpcNs);
     hashdeclGrpcServerOptions = init_hashdecl_GrpcServerOptions(GrpcNs);
 

@@ -57,6 +57,8 @@ public class GrpcChannel {
         HttpClientIo::HttpClientConnectionManager m_mgr;
         #! The maximum size of a response message received; <= 0 means no limit
         int m_max_message_size = 0;
+        #! The limits for Arrow record batches received
+        *hash<ArrowReadOptions> m_arrow_read_options;
     }
 
     #! Create a new gRPC channel to the given target
@@ -124,6 +126,7 @@ public class GrpcChannel {
             mgr_opts.max_response_body_size = opts.max_response_body_size;
         }
         m_max_message_size = opts.max_message_size ?? 0;
+        m_arrow_read_options = opts.arrow_read_options;
 
         m_mgr = new HttpClientIo::HttpClientConnectionManager(mgr_opts);
     }
@@ -235,6 +238,17 @@ public class GrpcChannel {
     */
     int getMaxMessageSize() {
         return m_max_message_size;
+    }
+
+    #! Returns the limits for Arrow record batches received on this channel
+    /** @return the limits, or @ref nothing for the default limits
+
+        @see @ref Qore::Grpc::GrpcChannelOptions "GrpcChannelOptions" \c arrow_read_options
+
+        @since %GrpcUtil 1.6
+    */
+    *hash<ArrowReadOptions> getArrowReadOptions() {
+        return m_arrow_read_options;
     }
 
     #! Acquire an HTTP/2 stream handle for a request

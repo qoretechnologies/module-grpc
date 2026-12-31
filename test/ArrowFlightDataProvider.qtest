@@ -744,6 +744,27 @@ public class ArrowFlightDataProviderTest inherits QUnit::Test {
         AbstractDataProvider conn_lf = conn_provider.getChildProvider("list-flights");
         assertThrows("GRPC-RESOURCE-EXHAUSTED", \conn_lf.doRequest(), (NOTHING,));
 
+        # the limits for record batches: a value of 0 is not the same as a missing value
+        assertEq("int", opts.arrow_max_converted_size.type);
+        assertEq("int", opts.arrow_max_uncompressed_size.type);
+        ArrowFlightConnection arrow_conn("limits", "size limits", flight_url, {},
+            {"arrow_max_converted_size": 0, "arrow_max_uncompressed_size": 10});
+        GrpcChannel arrow_channel = arrow_conn.get();
+        on_exit arrow_channel.shutdown();
+        assertEq(0, arrow_channel.getArrowReadOptions().max_converted_size);
+        assertEq(10, arrow_channel.getArrowReadOptions().max_uncompressed_size);
+        assertEq(NOTHING, channel.getArrowReadOptions().max_converted_size);
+
+        # the data provider of a connection has the limits of the connection
+        ArrowFlightConnection small_conn("limits", "size limits", flight_url, {}, {"arrow_max_converted_size": 1});
+        AbstractDataProvider small_get = small_conn.getDataProvider().getChildProvider("sales")
+            .getChildProvider("get");
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 1 bytes", \small_get.doRequest(), (NOTHING,));
+        # no limit
+        AbstractDataProvider arrow_get = arrow_conn.getDataProvider().getChildProvider("sales")
+            .getChildProvider("get");
+        assertEq(3, arrow_get.doRequest(NOTHING).size());
+
         # limits large enough for the responses
         ArrowFlightConnection ok_conn("limits", "size limits", flight_url, {}, {
             "max_message_size": 1024 * 1024,

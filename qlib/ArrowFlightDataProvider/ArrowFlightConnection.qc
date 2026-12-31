@@ -79,6 +79,22 @@ public class ArrowFlightConnection inherits ConnectionProvider::AbstractConnecti
                         "A larger response ends the call with the `RESOURCE_EXHAUSTED` status.  The response of a "
                         "streaming call is received one message at a time and is limited by `max_message_size` instead.",
                 },
+                "arrow_max_uncompressed_size": <ConnectionOptionInfo>{
+                    "display_name": "Max Arrow uncompressed size",
+                    "short_desc": "The maximum size of the uncompressed data of a record batch received",
+                    "type": "int",
+                    "desc": "The maximum size in bytes of the uncompressed data of one compressed Arrow record batch "
+                        "received from the server; `0` means no limit; the default is `1073741824` (1 GiB).\n\n"
+                        "A larger record batch raises an `ARROW-IPC-ERROR` exception.",
+                },
+                "arrow_max_converted_size": <ConnectionOptionInfo>{
+                    "display_name": "Max Arrow converted size",
+                    "short_desc": "The maximum size of the values converted from a record batch received",
+                    "type": "int",
+                    "desc": "The maximum estimated size in bytes of the values that are made from one Arrow record batch received "
+                        "from the server; `0` means no limit; the default is `2147483648` (2 GiB).\n\n"
+                        "A record batch whose values need more raises an `ARROW-IPC-ERROR` exception.",
+                },
                 "timeout_ms": <ConnectionOptionInfo>{
                     "display_name": "Timeout",
                     "short_desc": "Default call timeout in milliseconds",
@@ -133,7 +149,13 @@ public class ArrowFlightConnection inherits ConnectionProvider::AbstractConnecti
         if (self.opts.timeout_ms) {
             provider_opts.timeout_ms = self.opts.timeout_ms;
         }
-        provider_opts += getChannelOptions();
+        # the data provider has an option with the same name for each size limit
+        foreach string opt in (("max_message_size", "max_response_body_size", "arrow_max_uncompressed_size",
+            "arrow_max_converted_size")) {
+            if (exists self.opts{opt}) {
+                provider_opts{opt} = self.opts{opt};
+            }
+        }
         *hash<auto> tls_options = self.opts{TlsOptions};
         if (tls_options) {
             provider_opts.tls_options = tls_options;
@@ -214,6 +236,15 @@ public class ArrowFlightConnection inherits ConnectionProvider::AbstractConnecti
         if (self.opts.max_response_body_size) {
             rv.max_response_body_size = self.opts.max_response_body_size;
         }
+        # a value of 0 means no limit, so it is not the same as a missing value
+        hash<ArrowReadOptions> read_options();
+        if (exists self.opts.arrow_max_uncompressed_size) {
+            read_options.max_uncompressed_size = self.opts.arrow_max_uncompressed_size;
+        }
+        if (exists self.opts.arrow_max_converted_size) {
+            read_options.max_converted_size = self.opts.arrow_max_converted_size;
+        }
+        rv.arrow_read_options = read_options;
         return rv;
     }
 

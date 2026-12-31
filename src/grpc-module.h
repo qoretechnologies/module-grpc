@@ -54,11 +54,13 @@ extern const TypedHashDecl* hashdeclGrpcMethodInfo;
 DLLLOCAL TypedHashDecl* init_hashdecl_ArrowFieldInfo(QoreNamespace& ns);
 DLLLOCAL TypedHashDecl* init_hashdecl_ArrowSchemaInfo(QoreNamespace& ns);
 DLLLOCAL TypedHashDecl* init_hashdecl_ArrowIpcData(QoreNamespace& ns);
+DLLLOCAL TypedHashDecl* init_hashdecl_ArrowReadOptions(QoreNamespace& ns);
 
 // Global Arrow hashdecl pointers
 extern const TypedHashDecl* hashdeclArrowFieldInfo;
 extern const TypedHashDecl* hashdeclArrowSchemaInfo;
 extern const TypedHashDecl* hashdeclArrowIpcData;
+extern const TypedHashDecl* hashdeclArrowReadOptions;
 
 // Arrow class and class ID pointers (defined by QPP-generated code)
 extern QoreClass* QC_ARROWSCHEMA;

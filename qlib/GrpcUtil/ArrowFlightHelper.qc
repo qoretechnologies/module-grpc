@@ -65,18 +65,20 @@ public class ArrowFlightHelper {
         @param schema the Arrow schema for the record batch
         @param flight_data the FlightData message hash with \c data_header and
         \c data_body fields
+        @param read_options limits for the record batch; see @ref grpcarrowlimits
 
         @return the deserialized ArrowRecordBatch
 
         @throw ARROW-FLIGHT-ERROR if the FlightData message has no data_header
     */
-    static ArrowRecordBatch flightDataToBatch(ArrowSchema schema, hash<auto> flight_data) {
+    static ArrowRecordBatch flightDataToBatch(ArrowSchema schema, hash<auto> flight_data,
+            *hash<ArrowReadOptions> read_options) {
         if (!flight_data.data_header) {
             throw "ARROW-FLIGHT-ERROR",
                 "FlightData message has no data_header for record batch";
         }
         binary data_body = flight_data.data_body ?? binary();
-        return ArrowIpc::readRecordBatch(schema, flight_data.data_header, data_body);
+        return ArrowIpc::readRecordBatch(schema, flight_data.data_header, data_body, read_options);
     }
 
     #! Convert a FlightData message to a ColumnarResult
@@ -85,6 +87,7 @@ public class ArrowFlightHelper {
         @param schema the Arrow schema for the record batch
         @param flight_data the FlightData message hash with \c data_header and
         \c data_body fields
+        @param read_options limits for the record batch; see @ref grpcarrowlimits
 
         @return a \c Qore::SQL::ColumnarResult object
 
@@ -92,8 +95,9 @@ public class ArrowFlightHelper {
         \c ColumnarResult v2 support
         @throw ARROW-FLIGHT-ERROR if the FlightData message is invalid
     */
-    static auto flightDataToColumnarResult(ArrowSchema schema, hash<auto> flight_data) {
-        return ArrowFlightHelper::flightDataToBatch(schema, flight_data).toColumnarResult();
+    static auto flightDataToColumnarResult(ArrowSchema schema, hash<auto> flight_data,
+            *hash<ArrowReadOptions> read_options) {
+        return ArrowFlightHelper::flightDataToBatch(schema, flight_data, read_options).toColumnarResult();
     }
 
     #! Convert an ArrowSchema to a FlightData message

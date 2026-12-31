@@ -88,8 +88,10 @@ qclass ArrowRecordBatch [arg=QoreArrowRecordBatchHolder* holder; ns=Qore::Grpc];
 /** @param schema the Arrow schema needed to interpret the IPC data
     @param data_header the IPC message header (flatbuffer metadata describing column layout)
     @param data_body the IPC message body (raw column buffer data)
+    @param options limits for the data; see @ref grpcarrowlimits
 
-    @throw ARROW-IPC-ERROR if the IPC data cannot be deserialized, does not match the schema or has invalid values
+    @throw ARROW-IPC-ERROR if the IPC data cannot be deserialized, does not match the schema, has invalid values or
+        exceeds a limit
 
     @par Example:
     @code{.py}
@@ -101,14 +103,15 @@ list<hash<auto>> rows = batch.toRows();
 
     @since %grpc 1.0
 */
-ArrowRecordBatch::constructor(ArrowSchema[QoreArrowSchemaHolder] schema, binary data_header, binary data_body)
-        [flags=NAMED_ARGS] {
+ArrowRecordBatch::constructor(ArrowSchema[QoreArrowSchemaHolder] schema, binary data_header, binary data_body,
+        *hash<ArrowReadOptions> options) [flags=NAMED_ARGS] {
     auto batch = QoreArrowHelper::ipcToRecordBatch(
-        schema->schema, data_header, data_body, xsink);
+        schema->schema, data_header, data_body, options, xsink);
     if (!batch) {
         return;
     }
-    self->setPrivate(CID_ARROWRECORDBATCH, new QoreArrowRecordBatchHolder(batch));
+    self->setPrivate(CID_ARROWRECORDBATCH, new QoreArrowRecordBatchHolder(batch,
+        QoreArrowHelper::getMaxConvertedSize(options)));
 }
 
 //! Creates an ArrowRecordBatch from a Qore SQL ColumnarResult
@@ -394,6 +397,7 @@ printf("Total revenue: %n\n", total);
     @since %grpc 1.0
 */
 hash<auto> ArrowRecordBatch::toColumns() {
+    QoreArrowBudget budget(holder->max_converted_size);
     ReferenceHolder<QoreHashNode> hash(new QoreHashNode(autoTypeInfo), xsink);
 
     for (int i = 0; i < holder->batch->num_columns(); ++i) {
@@ -402,7 +406,7 @@ hash<auto> ArrowRecordBatch::toColumns() {
         }
         auto array = holder->batch->column(i);
         auto name = holder->batch->schema()->field(i)->name();
-        QoreListNode* list = QoreArrowHelper::arrayToList(array, xsink);
+        QoreListNode* list = QoreArrowHelper::arrayToList(array, budget, xsink);
         if (*xsink) {
             return QoreValue();
         }
@@ -435,6 +439,7 @@ for (hash<auto> row in rows) {
     @since %grpc 1.0
 */
 list<hash<auto>> ArrowRecordBatch::toRows() {
+    QoreArrowBudget budget(holder->max_converted_size);
     ReferenceHolder<QoreListNode> rows(new QoreListNode(autoHashTypeInfo), xsink);
 
     int64_t num_rows = holder->batch->num_rows();
@@ -448,13 +453,27 @@ list<hash<auto>> ArrowRecordBatch::toRows() {
             return QoreValue();
         }
         auto array = holder->batch->column(c);
-        QoreListNode* list = QoreArrowHelper::arrayToList(array, xsink);
+        QoreListNode* list = QoreArrowHelper::arrayToList(array, budget, xsink);
         if (*xsink) {
             return QoreValue();
         }
         col_lists.push_back(list);
         col_list_holder->push(list, xsink);
         if (*xsink) {
+            return QoreValue();
+        }
+    }
+
+    // the hashes of the rows: one for each row, also without columns, and a member for each column
+    if (!budget.take(num_rows, sizeof(QoreValue) + QoreArrowBudget::node_size, xsink)) {
+        return QoreValue();
+    }
+    for (int c = 0; c < num_cols; ++c) {
+        if (c && !(c % 100) && qore_check_cancel(xsink, "checking the size of Arrow rows")) {
+            return QoreValue();
+        }
+        int64_t name_size = holder->batch->schema()->field(c)->name().size();
+        if (!budget.take(num_rows, sizeof(QoreValue) + QoreArrowBudget::node_size + name_size, xsink)) {
             return QoreValue();
         }
     }
@@ -501,13 +520,14 @@ avg_price /= prices.size();
     @since %grpc 1.0
 */
 list<auto> ArrowRecordBatch::column(string name) [flags=NAMED_ARGS] {
+    QoreArrowBudget budget(holder->max_converted_size);
     auto array = holder->batch->GetColumnByName(std::string(name->c_str()));
     if (!array) {
         xsink->raiseException("ARROW-COLUMN-ERROR",
             "column '%s' not found in record batch", name->c_str());
         return QoreValue();
     }
-    return QoreArrowHelper::arrayToList(array, xsink);
+    return QoreArrowHelper::arrayToList(array, budget, xsink);
 }
 
 //! Returns a single column as a Qore list by column index
@@ -531,8 +551,9 @@ list<auto> ArrowRecordBatch::column(int index) [flags=NAMED_ARGS] {
             holder->batch->num_columns() - 1);
         return QoreValue();
     }
+    QoreArrowBudget budget(holder->max_converted_size);
     auto array = holder->batch->column(index);
-    return QoreArrowHelper::arrayToList(array, xsink);
+    return QoreArrowHelper::arrayToList(array, budget, xsink);
 }
 
 //! Converts the RecordBatch to a Qore SQL ColumnarResult
@@ -559,8 +580,9 @@ DataFrame::DataFrame df = DataFrame::DataFrame::fromColumnarResult(columns);
 */
 auto ArrowRecordBatch::toColumnarResult() [flags=RET_VALUE_ONLY] {
 #ifdef QORE_GRPC_HAVE_COLUMNAR_RESULT_V2
+    QoreArrowBudget budget(holder->max_converted_size);
     return qore_columnar_result_to_object(
-        QoreArrowHelper::recordBatchToColumnarResult(holder->batch, xsink), xsink);
+        QoreArrowHelper::recordBatchToColumnarResult(holder->batch, budget, xsink), xsink);
 #else
     xsink->raiseException("ARROW-COLUMNAR-ERROR",
         "ArrowRecordBatch::toColumnarResult() requires qore with ColumnarResult v2 support");

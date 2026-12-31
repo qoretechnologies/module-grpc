@@ -113,6 +113,29 @@
     times are within one day.  The fields of a schema read from binary data have the same limits as those in field
     definitions, also the limit of 128 nested levels.  Invalid data raises an \c ARROW-IPC-ERROR exception.
 
+    @section grpcarrowlimits Limits of Data Read
+
+    Two limits, the members of @ref Qore::Grpc::ArrowReadOptions "ArrowReadOptions", apply to a record batch that is
+    read from binary data, with their default values when no options are given; a value of 0 or less means no limit:
+
+    |!Member|!Default|!Meaning
+    |\c max_uncompressed_size|1 GiB|size in bytes of the uncompressed data of the batch
+    |\c max_converted_size|2 GiB|estimated size in bytes of the %Qore values made from the batch
+
+    Data that is not compressed is used in place and does not count for \c max_uncompressed_size; values that a
+    \c ColumnarResult uses without copying do not count for \c max_converted_size.  A record batch that exceeds a limit
+    raises an \c ARROW-IPC-ERROR exception: for \c max_uncompressed_size when it is read, and for
+    \c max_converted_size when its values are converted, for example by
+    @ref Qore::Grpc::ArrowRecordBatch::toRows() "ArrowRecordBatch::toRows()".
+
+    The size of converted values is counted for each call of a method that returns values of a batch, not for all
+    batches of a stream together.  Record batches that are made from %Qore values have no such limit.
+
+    The limits are given as an argument when a batch is read from binary data, in \c arrow_read_options of
+    @ref Qore::Grpc::GrpcChannelOptions "GrpcChannelOptions" for the streams of a Flight client, or with the options
+    \c arrow_max_uncompressed_size and \c arrow_max_converted_size of a \c flight:// connection or of the
+    \c ArrowFlightDataProvider.
+
     @section grpcarrowworkflow Arrow Flight Workflow
 
     A typical Arrow Flight data exchange follows this pattern:

@@ -156,7 +156,7 @@ public class ArrowFlightClient {
     */
     ArrowFlightStreamReader doGet(hash<auto> ticket, *hash<GrpcCallOptions> opts) {
         GrpcClientStream stream = m_client.serverStream("DoGet", ticket, opts);
-        return new ArrowFlightStreamReader(stream);
+        return new ArrowFlightStreamReader(stream, m_channel.getArrowReadOptions());
     }
 
     #! Write data to a dataset via DoPut
@@ -192,7 +192,7 @@ public class ArrowFlightClient {
         on_error {
             stream.cancel();
         }
-        return new ArrowFlightExchangeStream(stream, write_schema, descriptor);
+        return new ArrowFlightExchangeStream(stream, write_schema, descriptor, m_channel.getArrowReadOptions());
     }
 
     #! Execute an action on the server

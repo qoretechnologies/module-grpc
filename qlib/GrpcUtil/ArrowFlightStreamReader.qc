@@ -54,13 +54,18 @@ public class ArrowFlightStreamReader {
 
         #! Last app_metadata received
         *binary m_app_metadata;
+
+        #! Limits for the record batches read
+        *hash<ArrowReadOptions> m_read_options;
     }
 
     #! Create a new Arrow Flight stream reader
     /** @param stream the gRPC client stream from a DoGet call
+        @param read_options limits for the record batches read; see @ref grpcarrowlimits
     */
-    constructor(GrpcClientStream stream) {
+    constructor(GrpcClientStream stream, *hash<ArrowReadOptions> read_options) {
         m_stream = stream;
+        m_read_options = read_options;
     }
 
     #! Returns the Arrow schema for the stream
@@ -124,7 +129,7 @@ public class ArrowFlightStreamReader {
             if (!m_schema) {
                 throw "ARROW-FLIGHT-ERROR", "no schema available from Flight stream";
             }
-            return ArrowFlightHelper::flightDataToBatch(m_schema, flight_data);
+            return ArrowFlightHelper::flightDataToBatch(m_schema, flight_data, m_read_options);
         }
     }
 
