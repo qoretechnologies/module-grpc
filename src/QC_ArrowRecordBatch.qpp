@@ -465,7 +465,7 @@ list<hash<auto>> ArrowRecordBatch::toRows() {
     }
 
     // the hashes of the rows: one for each row, also without columns, and a member for each column
-    if (!budget.take(num_rows, sizeof(QoreValue) + QoreArrowBudget::node_size, xsink)) {
+    if (!budget.take(num_rows, sizeof(QoreValue) + QoreArrowBudget::hash_size, xsink)) {
         return QoreValue();
     }
     for (int c = 0; c < num_cols; ++c) {
@@ -473,7 +473,7 @@ list<hash<auto>> ArrowRecordBatch::toRows() {
             return QoreValue();
         }
         int64_t name_size = holder->batch->schema()->field(c)->name().size();
-        if (!budget.take(num_rows, sizeof(QoreValue) + QoreArrowBudget::node_size + name_size, xsink)) {
+        if (!budget.take(num_rows, sizeof(QoreValue) + QoreArrowBudget::member_size + name_size, xsink)) {
             return QoreValue();
         }
     }

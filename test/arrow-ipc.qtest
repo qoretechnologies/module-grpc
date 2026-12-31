@@ -1619,8 +1619,8 @@ public class ArrowIpcTest inherits QUnit::Test {
 
     testReadLimits() {
         hash<auto> item = {"name": "n", "type": "int32"};
-        # the estimated size of the list of a column: 8 bytes for each value, 64 for each string, list or hash and for
-        # each hash member, and the bytes of strings and names
+        # the estimated size of the list of a column: 8 bytes for each value, 64 for each string, binary, date or list,
+        # 128 for each number, 232 for each hash, 80 for each hash member, and the bytes of strings and names
         checkConvertedSize("null", (NOTHING, NOTHING, NOTHING), 24);
         checkConvertedSize("int32", (1, 2), 16);
         # a bool needs one bit in the message and the size of a value in a list
@@ -1629,25 +1629,39 @@ public class ArrowIpcTest inherits QUnit::Test {
         checkConvertedSize("binary", (<00010203>,), 76);
         checkConvertedSize("list", ((1, 2),), 88, (item,));
         checkConvertedSize("fixed_size_list[2]", ((1, 2),), 88, (item,));
-        checkConvertedSize("struct", ({"n": 1},), 145, (item,));
-        checkConvertedSize("map", ({"a": 1},), 145, ({"name": "key", "type": "utf8"}, item));
+        checkConvertedSize("struct", ({"n": 1},), 329, (item,));
+        checkConvertedSize("map", ({"a": 1},), 329, ({"name": "key", "type": "utf8"}, item));
+        checkConvertedSize("decimal128(10, 2)", (1.5n, NOTHING), 272);
+
+        # an integer with more than 48 bits needs 32 bytes more, and one above the largest int is a number
+        hash<auto> int64_item = {"name": "n", "type": "int64"};
+        checkConvertedSize("int64", (140737488355327, -140737488355328), 16);
+        checkConvertedSize("int64", (140737488355328,), 40);
+        checkConvertedSize("int64", (-140737488355329,), 40);
+        checkConvertedSize("int64", (9223372036854775807, NOTHING, 1), 56);
+        checkConvertedSize("uint64", (140737488355327,), 8);
+        checkConvertedSize("uint64", (140737488355328,), 40);
+        checkConvertedSize("uint64", (9223372036854775807,), 40);
+        checkConvertedSize("uint64", (9223372036854775808n,), 136);
+        checkConvertedSize("list", ((1, 140737488355328),), 120, (int64_item,));
+        checkConvertedSize("struct", ({"n": 140737488355328},), 361, (int64_item,));
 
         # the rows are hashes with a member for each column
         ArrowSchema schema(({"name": "c", "type": "null"},));
         ArrowRecordBatch batch(schema, {"c": (NOTHING, NOTHING)});
         hash<ArrowIpcData> ipc = batch.toIpc();
-        assertEq(2, readWithLimit(schema, ipc, 306).toRows().size());
-        ArrowRecordBatch less = readWithLimit(schema, ipc, 305);
-        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 305 bytes", sub () { less.toRows(); });
+        assertEq(2, readWithLimit(schema, ipc, 674).toRows().size());
+        ArrowRecordBatch less = readWithLimit(schema, ipc, 673);
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 673 bytes", sub () { less.toRows(); });
 
         # the rows of a batch without columns are counted as well
         ArrowSchema empty(());
         hash<ArrowIpcData> empty_ipc = new ArrowRecordBatch(empty, ({}, {}, {})).toIpc();
-        assertEq(({}, {}, {}), readWithLimit(empty, empty_ipc, 216).toRows());
-        less = readWithLimit(empty, empty_ipc, 215);
+        assertEq(({}, {}, {}), readWithLimit(empty, empty_ipc, 720).toRows());
+        less = readWithLimit(empty, empty_ipc, 719);
         assertEq(3, less.numRows());
         assertEq({}, less.toColumns());
-        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 215 bytes", sub () { less.toRows(); });
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 719 bytes", sub () { less.toRows(); });
 
         # no limit
         foreach int max in ((0, -1)) {
@@ -1700,6 +1714,14 @@ public class ArrowIpcTest inherits QUnit::Test {
         assertEq("object", result.type());
         ArrowRecordBatch less = readWithLimit(schema1, ipc, 81);
         assertThrows("ARROW-IPC-ERROR", "more than the maximum of 81 bytes", sub () { less.toColumnarResult(); });
+
+        # the integers of a list are copied
+        ArrowSchema schema2(({"name": "l", "type": "list", "children": ({"name": "n", "type": "int64"},)},));
+        ipc = new ArrowRecordBatch(schema2, {"l": ((1, 140737488355328, NOTHING),)}).toIpc();
+        result = readWithLimit(schema2, ipc, 128).toColumnarResult();
+        assertEq("object", result.type());
+        less = readWithLimit(schema2, ipc, 127);
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 127 bytes", sub () { less.toColumnarResult(); });
     }
 
     testValueLimits() {

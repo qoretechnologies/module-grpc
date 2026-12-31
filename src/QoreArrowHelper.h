@@ -52,8 +52,16 @@ public:
     //! No limit
     static constexpr int64_t unlimited = std::numeric_limits<int64_t>::max();
 
-    //! The estimated size of a node, or of a hash member without its key and value
+    //! The estimated size of a string, binary, date or list, without its contents
     static constexpr int64_t node_size = 64;
+    //! The estimated size of an integer that does not fit in a QoreValue
+    static constexpr int64_t int_node_size = 32;
+    //! The estimated size of a number
+    static constexpr int64_t number_size = 128;
+    //! The estimated size of a hash without its members; an empty hash needs less
+    static constexpr int64_t hash_size = 232;
+    //! The estimated size of a hash member without its key and value
+    static constexpr int64_t member_size = 80;
 
     DLLLOCAL explicit QoreArrowBudget(int64_t max) : max(max), left(max) {
     }
@@ -73,6 +81,9 @@ public:
     }
 
     //! Returns the estimated size of a value of the type in a list, without the contents of strings, lists and hashes
+    /** The size of an integer that does not fit in a QoreValue, and of the value of a union, depends on the value; it
+        is taken when the value is converted.
+    */
     DLLLOCAL static int64_t getValueSize(const arrow::DataType& type);
 
 private:

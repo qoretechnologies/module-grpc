@@ -140,6 +140,10 @@
     The size of converted values is counted for each call of a method that returns values of a batch, not for all
     batches of a stream together.  Record batches that are made from %Qore values have no such limit.
 
+    The size is an estimate that is calculated from the types, the number and the lengths of the values; an integer
+    with more than 48 bits counts more than a smaller one.  The memory that is really used can differ from it by a
+    factor of about 1.5, depending on the kind of the values and on the memory allocator.
+
     The limits are given as an argument when a batch is read from binary data, in \c arrow_read_options of
     @ref Qore::Grpc::GrpcChannelOptions "GrpcChannelOptions" for the streams of a Flight client, or with the options
     \c arrow_max_uncompressed_size and \c arrow_max_converted_size of a \c flight:// connection or of the

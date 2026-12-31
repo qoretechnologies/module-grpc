@@ -1207,10 +1207,34 @@ int64_t QoreArrowBudget::getValueSize(const arrow::DataType& type) {
         case arrow::Type::HALF_FLOAT:
         case arrow::Type::FLOAT:
         case arrow::Type::DOUBLE:
+        case arrow::Type::DENSE_UNION:
+        case arrow::Type::SPARSE_UNION:
             return sizeof(QoreValue);
+        case arrow::Type::DECIMAL128:
+        case arrow::Type::DECIMAL256:
+            return sizeof(QoreValue) + number_size;
+        case arrow::Type::STRUCT:
+        case arrow::Type::MAP:
+            return sizeof(QoreValue) + hash_size;
+        case arrow::Type::DICTIONARY:
+            return getValueSize(*static_cast<const arrow::DictionaryType&>(type).value_type());
         default:
             return sizeof(QoreValue) + node_size;
     }
+}
+
+//! Returns an integer; takes the size of its node from the budget first if it does not fit in a QoreValue
+static QoreValue getIntValue(int64_t value, QoreArrowBudget& budget, ExceptionSink* xsink) {
+    if (!QoreValue::fitsInline(value) && !budget.take(1, QoreArrowBudget::int_node_size, xsink)) {
+        return QoreValue();
+    }
+    return static_cast<int64>(value);
+}
+
+//! Takes the size of the value of a union, which is not known from the type of the union
+static bool takeUnionValue(const arrow::Array& child, QoreArrowBudget& budget, ExceptionSink* xsink) {
+    return budget.take(1, QoreArrowBudget::getValueSize(*child.type()) - static_cast<int64_t>(sizeof(QoreValue)),
+        xsink);
 }
 
 int64_t QoreArrowHelper::getMaxConvertedSize(const QoreHashNode* options) {
@@ -1234,7 +1258,7 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
         case arrow::Type::INT32:
             return (int64)std::static_pointer_cast<arrow::Int32Array>(array)->Value(index);
         case arrow::Type::INT64:
-            return std::static_pointer_cast<arrow::Int64Array>(array)->Value(index);
+            return getIntValue(std::static_pointer_cast<arrow::Int64Array>(array)->Value(index), budget, xsink);
 
         case arrow::Type::UINT8:
             return (int64)std::static_pointer_cast<arrow::UInt8Array>(array)->Value(index);
@@ -1245,9 +1269,12 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
         case arrow::Type::UINT64: {
             uint64_t v = std::static_pointer_cast<arrow::UInt64Array>(array)->Value(index);
             if (v > (uint64_t)std::numeric_limits<int64_t>::max()) {
+                if (!budget.take(1, QoreArrowBudget::number_size, xsink)) {
+                    return QoreValue();
+                }
                 return new QoreNumberNode(std::to_string(v).c_str());
             }
-            return (int64)v;
+            return getIntValue(static_cast<int64_t>(v), budget, xsink);
         }
 
         case arrow::Type::HALF_FLOAT: {
@@ -1450,7 +1477,7 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
                     return QoreValue();
                 }
                 const auto& field = struct_type->field(i);
-                if (!budget.take(1, static_cast<int64_t>(field->name().size()) + QoreArrowBudget::node_size
+                if (!budget.take(1, static_cast<int64_t>(field->name().size()) + QoreArrowBudget::member_size
                         + QoreArrowBudget::getValueSize(*field->type()), xsink)) {
                     return QoreValue();
                 }
@@ -1539,7 +1566,7 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
             int64_t length = map_array->value_length(index);
 
             // the size of each key is taken when the key is converted
-            if (!budget.take(length, QoreArrowBudget::node_size + QoreArrowBudget::getValueSize(*items->type()),
+            if (!budget.take(length, QoreArrowBudget::member_size + QoreArrowBudget::getValueSize(*items->type()),
                     xsink)) {
                 return QoreValue();
             }
@@ -1588,12 +1615,18 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
             int child_id = union_array->child_id(index);
             auto child = union_array->field(child_id);
             int64_t offset = union_array->value_offset(index);
+            if (!takeUnionValue(*child, budget, xsink)) {
+                return QoreValue();
+            }
             return scalarToQore(child, offset, budget, xsink);
         }
         case arrow::Type::SPARSE_UNION: {
             auto union_array = std::static_pointer_cast<arrow::SparseUnionArray>(array);
             int child_id = union_array->child_id(index);
             auto child = union_array->field(child_id);
+            if (!takeUnionValue(*child, budget, xsink)) {
+                return QoreValue();
+            }
             return scalarToQore(child, index, budget, xsink);
         }
 
@@ -2266,6 +2299,20 @@ static bool takeImportedValues(const arrow::Array& array, QoreArrowBudget& budge
         return false;
     }
     switch (array.type_id()) {
+        case arrow::Type::INT64: {
+            // the values that do not fit in a QoreValue
+            const auto& int_array = static_cast<const arrow::Int64Array&>(array);
+            int64_t count = 0;
+            for (int64_t i = 0; i < array.length(); ++i) {
+                if (!(i & 0xff) && i > 0 && qore_check_cancel(xsink, "checking the size of Arrow integers")) {
+                    return false;
+                }
+                if (!int_array.IsNull(i) && !QoreValue::fitsInline(int_array.Value(i))) {
+                    ++count;
+                }
+            }
+            return budget.take(count, QoreArrowBudget::int_node_size, xsink);
+        }
         case arrow::Type::STRING:
             return budget.take(1, static_cast<const arrow::StringArray&>(array).total_values_length(), xsink);
         case arrow::Type::LARGE_STRING:
@@ -2281,7 +2328,7 @@ static bool takeImportedValues(const arrow::Array& array, QoreArrowBudget& budge
                     return false;
                 }
                 int64_t name_size = array.type()->field(i)->name().size();
-                if (!budget.take(array.length(), QoreArrowBudget::node_size + name_size, xsink)
+                if (!budget.take(array.length(), QoreArrowBudget::member_size + name_size, xsink)
                         || !takeImportedValues(*struct_array.field(i), budget, xsink)) {
                     return false;
                 }
