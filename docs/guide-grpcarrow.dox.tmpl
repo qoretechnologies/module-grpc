@@ -111,7 +111,8 @@
     A record batch read from binary data is checked completely before it is returned: the lengths, offsets and
     dictionary indexes, that strings are valid UTF-8, that decimal values fit the precision of their column, and that
     times are within one day.  The fields of a schema read from binary data have the same limits as those in field
-    definitions, also the limit of 128 nested levels.  Invalid data raises an \c ARROW-IPC-ERROR exception.
+    definitions, also the limit of 128 nested levels, but a map counts as two levels here, as it is stored as a list of
+    structs.  Invalid data raises an \c ARROW-IPC-ERROR exception.
 
     @section grpcarrowlimits Limits of Data Read
 

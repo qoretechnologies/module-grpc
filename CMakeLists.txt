@@ -171,6 +171,10 @@ set(CPP_SRC
 
 # Apache Arrow is required for Arrow Flight support (IPC, schema, record batches)
 find_package(Arrow CONFIG REQUIRED)
+# the version is compared here, as Arrow's package file accepts only a requested version with the same major version
+if(NOT Arrow_VERSION VERSION_GREATER_EQUAL 12.0.0)
+    message(FATAL_ERROR "Apache Arrow 12.0.0 or later is required; found version '${Arrow_VERSION}'")
+endif()
 message(STATUS "Found Apache Arrow: ${ARROW_FULL_SO_VERSION}")
 message(STATUS "Arrow include dirs: ${ARROW_INCLUDE_DIR}")
 

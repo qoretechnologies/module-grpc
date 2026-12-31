@@ -1421,6 +1421,16 @@ public class ArrowIpcTest inherits QUnit::Test {
             assertThrows("ARROW-TYPE-ERROR", "failed to rescale", sub () {
                 ArrowRecordBatch bad(schema, {"c": ("1.234",)});
             }, NOTHING, type);
+            # a string in any encoding
+            ArrowRecordBatch batch1(schema, {"c": (convert_encoding("12.50", "UTF-16LE"),)});
+            assertEq(12.5n, batch1.column("c")[0], type);
+            # the whole string must be a number, also the part after a zero byte
+            binary zero_bin = <31322e35300078>;
+            string zero = zero_bin.toString("UTF-8");
+            assertEq(7, zero.size(), type);
+            assertThrows("ARROW-TYPE-ERROR", "failed to parse", sub () {
+                ArrowRecordBatch bad(schema, {"c": (zero,)});
+            }, NOTHING, type);
         }
     }
 
@@ -1658,6 +1668,12 @@ public class ArrowIpcTest inherits QUnit::Test {
         assertThrows("ARROW-SCHEMA-ERROR", "deeper than the maximum of 128 levels", sub () {
             ArrowSchema deep((createNestedField(129),));
         });
+
+        # a map counts as two levels when a schema is read
+        ArrowSchema maps((createNestedMap(50),));
+        assertEq(("f",), new ArrowSchema(maps.toIpc()).fieldNames());
+        binary ipc = new ArrowSchema((createNestedMap(65),)).toIpc();
+        assertThrows("ARROW-IPC-ERROR", sub () { ArrowSchema deep(ipc); });
     }
 
     testColumnKinds() {
@@ -1839,6 +1855,12 @@ public class ArrowIpcTest inherits QUnit::Test {
             return {"name": "f", "type": "int32"};
         }
         return {"name": "f", "type": "struct", "children": (createNestedField(depth - 1),)};
+    }
+
+    # Returns a field with the given number of nested maps
+    private hash<auto> createNestedMap(int depth) {
+        hash<auto> value = depth == 1 ? {"name": "value", "type": "int32"} : createNestedMap(depth - 1);
+        return {"name": "f", "type": "map", "children": ({"name": "key", "type": "utf8"}, value)};
     }
 
     private auto createSimpleFields() {

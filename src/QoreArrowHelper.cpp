@@ -456,9 +456,12 @@ static bool getDecimalValue(const QoreValue val, const char* name, const arrow::
         ExceptionSink* xsink) {
     int32_t precision = static_cast<const arrow::DecimalType&>(type).precision();
     int32_t scale = static_cast<const arrow::DecimalType&>(type).scale();
-    QoreStringValueHelper str(val);
+    QoreStringValueHelper str(val, QCS_UTF8, xsink);
+    if (*xsink) {
+        return false;
+    }
     int32_t out_precision, out_scale;
-    auto parse_status = T::FromString(std::string(str->c_str()), &dec_val, &out_precision, &out_scale);
+    auto parse_status = T::FromString(std::string(str->c_str(), str->size()), &dec_val, &out_precision, &out_scale);
     if (!parse_status.ok()) {
         xsink->raiseException("ARROW-TYPE-ERROR",
             "failed to parse %s value '%s': %s", name, str->c_str(), parse_status.ToString().c_str());
