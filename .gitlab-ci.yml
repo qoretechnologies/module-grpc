@@ -1,11 +1,20 @@
 stages:
   - test
 
-# Hold one project lock for the entire parallel test matrix.
+default:
+  tags: ["k8s", "amd64"]
+
+variables:
+  REPO_NAME: module-grpc
+
+# The bridge holds the lock until every platform job in the child has finished.
 module-tests:
   stage: test
   interruptible: true
   resource_group: tests-$CI_PROJECT_NAME
+  needs:
+    - job: github-pending
+      artifacts: false
   variables:
     MODULE_PARENT_SOURCE: $CI_PIPELINE_SOURCE
   trigger:
@@ -14,3 +23,42 @@ module-tests:
     strategy: mirror
     forward:
       pipeline_variables: true
+
+# The required check represents this pipeline, including any platform jobs that reused a tested tree.
+.github-status-job:
+  image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop
+  services: []
+  before_script: []
+
+github-pending:
+  interruptible: true
+  extends: .github-status-job
+  stage: .pre
+  script:
+    - sh test/docker_test/ci-github-status.sh pending
+
+pipeline-passed:
+  extends: .github-status-job
+  stage: .post
+  when: on_success
+  needs:
+    - job: github-pending
+      artifacts: false
+    - job: module-tests
+      artifacts: false
+  script:
+    - sh test/docker_test/ci-github-status.sh passed
+  artifacts:
+    when: always
+    paths: [ci-pipeline-passed]
+    expire_in: 7 days
+
+github-status:
+  extends: .github-status-job
+  stage: .post
+  when: always
+  needs:
+    - job: pipeline-passed
+      artifacts: true
+  script:
+    - sh test/docker_test/ci-github-status.sh final
