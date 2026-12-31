@@ -1,3 +1,11 @@
+qore-grpc-module (1.1.0-0qore1~ubuntu26.04) resolute; urgency=medium
+
+  * Validate Arrow schemas, column values, column type parameters, and binary
+    IPC data read.
+  * Convert non-UTF-8 strings to UTF-8 for Arrow columns.
+
+ -- David Nichols <david@qore.org>  Thu, 31 Dec 2026 11:35:00 +0000
+
 qore-grpc-module (1.0.0~git20260930.1-0qore1~ubuntu26.04) resolute; urgency=medium
 
   * Run documentation postprocessing through cmake -E env so quoted build

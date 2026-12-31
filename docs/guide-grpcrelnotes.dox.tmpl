@@ -4,6 +4,14 @@
 
     @tableofcontents
 
+    @section grpc_v1_1_0 grpc Module Version 1.1.0
+    - @ref Qore::Grpc::ArrowSchema "ArrowSchema" and @ref Qore::Grpc::ArrowRecordBatch "ArrowRecordBatch" check the
+      types of field definitions, columns and values and the parameters of column types; strings and other values that
+      a binary or date column cannot take raise an exception (see @ref grpcarrowvalues)
+    - record batches and schemas read from binary data are validated before they are returned (see @ref grpcarrowcheck)
+    - building the module requires Apache Arrow 12.0 or later
+    - strings in other encodings are converted to UTF-8 for Arrow columns
+
     @section grpc_v1_0_1 grpc Module Version 1.0.1
     - <b>\c max_message_size</b>: a server refuses a request message of more than 4 MiB (64 MiB for an
       @ref Grpc::ArrowFlightServer "ArrowFlightServer") unless this server option allows larger ones; before, there was
