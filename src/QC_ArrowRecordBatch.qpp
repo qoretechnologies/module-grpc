@@ -435,7 +435,7 @@ for (hash<auto> row in rows) {
     @since %grpc 1.0
 */
 list<hash<auto>> ArrowRecordBatch::toRows() {
-    ReferenceHolder<QoreListNode> rows(new QoreListNode(autoTypeInfo), xsink);
+    ReferenceHolder<QoreListNode> rows(new QoreListNode(autoHashTypeInfo), xsink);
 
     int64_t num_rows = holder->batch->num_rows();
     int num_cols = holder->batch->num_columns();

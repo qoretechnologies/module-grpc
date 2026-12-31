@@ -118,6 +118,7 @@ public class ArrowIpcTest inherits QUnit::Test {
         addTestCase("kinds of columns", \testColumnKinds());
         addTestCase("kinds of column values", \testColumnValueKinds());
         addTestCase("values stored as null", \testValuesStoredAsNull());
+        addTestCase("declared types of results", \testDeclaredResultTypes());
 
         set_return_value(main());
     }
@@ -1602,6 +1603,50 @@ public class ArrowIpcTest inherits QUnit::Test {
                 assertEq(NOTHING, value, sprintf("%s row %d", type, $#));
             }
         }
+    }
+
+    testDeclaredResultTypes() {
+        # each result is assigned to a variable of the type that the method declares
+        ArrowSchema schema((
+            {
+                "name": "s",
+                "type": "struct",
+                "metadata": {"unit": "m"},
+                "children": (
+                    {"name": "n", "type": "list", "children": ({"name": "item", "type": "int64"},)},
+                ),
+            },
+            {"name": "i", "type": "int64", "nullable": False},
+        ), {"source": "test"});
+        hash<ArrowSchemaInfo> info = schema.info();
+        *hash<string, string> metadata = info.metadata;
+        assertEq({"source": "test"}, metadata);
+        list<hash<ArrowFieldInfo>> fields = info.fields;
+        assertEq(2, fields.size());
+        hash<ArrowFieldInfo> field = fields[0];
+        assertEq("struct", field.type);
+        *hash<string, string> field_metadata = field.metadata;
+        assertEq({"unit": "m"}, field_metadata);
+        *list<hash<ArrowFieldInfo>> children = field.children;
+        assertEq(1, children.size());
+        *list<hash<ArrowFieldInfo>> items = children[0].children;
+        assertEq("item", items[0].name);
+        assertEq("int64", items[0].type);
+
+        # members without a value are missing
+        assertEq(("name", "type", "nullable"), keys fields[1]);
+        assertEq(("fields",), keys (new ArrowSchema(createSimpleFields()).info()));
+
+        ArrowRecordBatch batch(schema, {"s": ({"n": (1, 2)}, {"n": (3,)}), "i": (5, 6)});
+        hash<ArrowIpcData> ipc = batch.toIpc();
+        hash<ArrowIpcData> ipc1 = ArrowIpc::writeRecordBatch(batch);
+        assertEq(ipc.data_header, ipc1.data_header);
+        assertEq(ipc.data_body, ipc1.data_body);
+        list<hash<auto>> rows = batch.toRows();
+        assertEq(({"s": {"n": (1, 2)}, "i": 5}, {"s": {"n": (3,)}, "i": 6}), rows);
+        ArrowRecordBatch batch1(schema, ipc.data_header, ipc.data_body);
+        list<hash<auto>> rows1 = batch1.toRows();
+        assertEq(rows, rows1);
     }
 
     # --- Helpers ---

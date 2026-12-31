@@ -25,6 +25,7 @@
 */
 
 #include "QoreArrowHelper.h"
+#include "grpc-module.h"
 
 #include <arrow/array.h>
 #include <arrow/builder.h>
@@ -2097,7 +2098,7 @@ QoreColumnarResult* QoreArrowHelper::recordBatchToColumnarResult(
 
 QoreHashNode* QoreArrowHelper::fieldToHash(const std::shared_ptr<arrow::Field>& field,
         ExceptionSink* xsink) {
-    ReferenceHolder<QoreHashNode> hash(new QoreHashNode(autoTypeInfo), xsink);
+    ReferenceHolder<QoreHashNode> hash(new QoreHashNode(hashdeclArrowFieldInfo, xsink), xsink);
 
     hash->setKeyValue("name", new QoreStringNode(field->name()), xsink);
     if (*xsink) {
@@ -2123,7 +2124,7 @@ QoreHashNode* QoreArrowHelper::fieldToHash(const std::shared_ptr<arrow::Field>& 
     // children (for nested types)
     auto type = field->type();
     if (type->num_fields() > 0) {
-        ReferenceHolder<QoreListNode> children(new QoreListNode(autoTypeInfo), xsink);
+        ReferenceHolder<QoreListNode> children(new QoreListNode(hashdeclArrowFieldInfo->getTypeInfo()), xsink);
         for (int i = 0; i < type->num_fields(); ++i) {
             if (i && !(i % 100) && qore_check_cancel(xsink, "building Arrow field children")) {
                 return nullptr;
@@ -2153,7 +2154,7 @@ QoreHashNode* QoreArrowHelper::metadataToHash(
         return nullptr;
     }
 
-    ReferenceHolder<QoreHashNode> hash(new QoreHashNode(autoTypeInfo), xsink);
+    ReferenceHolder<QoreHashNode> hash(new QoreHashNode(stringTypeInfo), xsink);
     for (int64_t i = 0; i < metadata->size(); ++i) {
         if (i && !(i % 100) && qore_check_cancel(xsink, "converting Arrow metadata to Qore")) {
             return nullptr;
@@ -2188,10 +2189,10 @@ std::shared_ptr<arrow::KeyValueMetadata> QoreArrowHelper::hashToMetadata(
 
 QoreHashNode* QoreArrowHelper::schemaToHash(const std::shared_ptr<arrow::Schema>& schema,
         ExceptionSink* xsink) {
-    ReferenceHolder<QoreHashNode> hash(new QoreHashNode(autoTypeInfo), xsink);
+    ReferenceHolder<QoreHashNode> hash(new QoreHashNode(hashdeclArrowSchemaInfo, xsink), xsink);
 
     // fields
-    ReferenceHolder<QoreListNode> fields(new QoreListNode(autoTypeInfo), xsink);
+    ReferenceHolder<QoreListNode> fields(new QoreListNode(hashdeclArrowFieldInfo->getTypeInfo()), xsink);
     for (int i = 0; i < schema->num_fields(); ++i) {
         if (i && !(i % 100) && qore_check_cancel(xsink, "converting Arrow schema to hash")) {
             return nullptr;
@@ -2749,7 +2750,7 @@ QoreHashNode* QoreArrowHelper::recordBatchToIpc(
         }
     }
 
-    ReferenceHolder<QoreHashNode> result(new QoreHashNode(autoTypeInfo), xsink);
+    ReferenceHolder<QoreHashNode> result(new QoreHashNode(hashdeclArrowIpcData, xsink), xsink);
     result->setKeyValue("data_header", header_bin.release(), xsink);
     if (*xsink) {
         return nullptr;
