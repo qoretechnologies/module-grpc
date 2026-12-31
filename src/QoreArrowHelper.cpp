@@ -250,6 +250,13 @@ static bool raiseDateRange(const arrow::DataType& type, const char* column, size
     return false;
 }
 
+//! Raises the exception for a relative date (a duration) in a column of calendar dates; returns false
+static bool raiseRelativeDate(const arrow::DataType& type, const char* column, size_t row, ExceptionSink* xsink) {
+    xsink->raiseException("ARROW-TYPE-ERROR", "the date in row %zu of column '%s' is a relative date; the Arrow type "
+        "'%s' needs an absolute date", row, column, type.ToString().c_str());
+    return false;
+}
+
 //! Splits a type string into its name and its parameters
 /** @param type_name the type string, such as \c "timestamp[us]"
     @param base the name of the type, such as \c "timestamp"
@@ -1782,6 +1789,9 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             }
             if (dt) {
                 int32_t days;
+                if (dt->isRelative()) {
+                    return raiseRelativeDate(*type, column, row, xsink);
+                }
                 if (!getEpochDays(*dt, days)) {
                     return raiseDateRange(*type, column, row, xsink);
                 }
@@ -1798,6 +1808,9 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             }
             if (dt) {
                 int32_t days;
+                if (dt->isRelative()) {
+                    return raiseRelativeDate(*type, column, row, xsink);
+                }
                 if (!getEpochDays(*dt, days)) {
                     return raiseDateRange(*type, column, row, xsink);
                 }
