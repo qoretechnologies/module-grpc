@@ -6,20 +6,46 @@ default:
   tags:
     - k8s
     - amd64
+  before_script:
+    - . test/docker_test/tree-tested-skip.sh
 
 variables:
-  GITHUB_ORG: qoretechnologies
   REPO_NAME: module-grpc
 
-.platform-test:
-  stage: test
+# Only a push (merge) to develop reuses an earlier passing pipeline for the same Git tree: pipelines started by
+# another pipeline (for example, a new Qore test image), a schedule, or manually run every job in full.
+# When tree-already-tested runs and finds a passing pipeline, tree-tested-skip.sh ends the platform jobs with
+# success; when it does not run, the optional need is omitted and tree-tested-skip.sh runs the job in full.
+tree-already-tested:
+  stage: .pre
+  image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop
+  services: []
+  before_script: []
+  variables:
+    GIT_DEPTH: "3"
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop" && $MODULE_PARENT_SOURCE == "push"
   script:
-    - CI_PIPELINE_SOURCE="$MODULE_PARENT_SOURCE" python3 test/docker_test/platform-ci.py
+    - python3 -B -W error test/docker_test/test_squash_head.py
+    - CI_PIPELINE_SOURCE="$MODULE_PARENT_SOURCE" sh test/docker_test/tree-already-tested.sh
+  artifacts:
+    reports:
+      dotenv: tree-tested.env
 
 test-ubuntu:
-  extends: .platform-test
+  stage: test
+  needs:
+    - job: tree-already-tested
+      optional: true
   image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop
+  script:
+    - test/docker_test/test-ubuntu.sh
 
 test-alpine:
-  extends: .platform-test
+  stage: test
+  needs:
+    - job: tree-already-tested
+      optional: true
   image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop-alpine
+  script:
+    - test/docker_test/test-alpine.sh

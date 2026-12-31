@@ -319,7 +319,12 @@ GrpcMessageLimit::constructor(list<binary> files, int max_values, int max_depth)
 
     ConstListIterator li(files);
     while (li.next()) {
-        const BinaryNode* b = li.getValue().get<const BinaryNode>();
+        QoreCheckedValueHolder holder(xsink);
+        const BinaryNode* b = holder.resolve<const BinaryNode>(li.getValue(), "GRPC-MESSAGE-LIMIT-ERROR",
+            "file descriptor %zu", static_cast<size_t>(li.index()));
+        if (!b) {
+            return;
+        }
         if (!l->addFile(static_cast<const unsigned char*>(b->getPtr()), b->size())) {
             xsink->raiseException("GRPC-MESSAGE-LIMIT-ERROR", "file descriptor %d is not valid",
                 static_cast<int>(li.index()));

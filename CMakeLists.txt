@@ -3,8 +3,8 @@ cmake_minimum_required(VERSION 3.21...3.31)
 project(qore-grpc-module)
 
 set(VERSION_MAJOR 1)
-set(VERSION_MINOR 0)
-set(VERSION_PATCH 1)
+set(VERSION_MINOR 1)
+set(VERSION_PATCH 0)
 
 set(PROJECT_VERSION "${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}")
 
@@ -22,7 +22,7 @@ if (UNIX AND NOT APPLE)
     set(LINUX TRUE)
 endif()
 
-find_package(Qore 2.0 REQUIRED)
+find_package(Qore 3.0 REQUIRED)
 list(APPEND QORE_DOXYGEN_MODULES protobuf AsyncSocketIo HttpClientIo HttpServerAsyncIo
     ConnectionProvider DataProvider RestClient Util)
 option(QORE_GRPC_STRICT_DOCS "Fail gRPC documentation builds on warnings" OFF)
@@ -171,6 +171,10 @@ set(CPP_SRC
 
 # Apache Arrow is required for Arrow Flight support (IPC, schema, record batches)
 find_package(Arrow CONFIG REQUIRED)
+# the version is compared here, as Arrow's package file accepts only a requested version with the same major version
+if(NOT Arrow_VERSION VERSION_GREATER_EQUAL 12.0.0)
+    message(FATAL_ERROR "Apache Arrow 12.0.0 or later is required; found version '${Arrow_VERSION}'")
+endif()
 message(STATUS "Found Apache Arrow: ${ARROW_FULL_SO_VERSION}")
 message(STATUS "Arrow include dirs: ${ARROW_INCLUDE_DIR}")
 

@@ -106,6 +106,18 @@ public class ArrowIpcTest inherits QUnit::Test {
         addTestCase("negative column index", \testNegativeColumnIndex());
         addTestCase("invalid type name", \testInvalidTypeName());
         addTestCase("invalid record batch IPC", \testInvalidRecordBatchIpc());
+        addTestCase("parameters of column types", \testTypeParameters());
+        addTestCase("limits of column types", \testTypeLimits());
+        addTestCase("scales of decimal values", \testDecimalScales());
+        addTestCase("size of null values", \testNullValueSize());
+        addTestCase("round trip of each column type", \testTypeRoundTrip());
+        addTestCase("binary data that is not IPC data", \testOtherBinaryData());
+        addTestCase("values within the limits of their column", \testValueLimits());
+        addTestCase("kinds of field definitions", \testFieldDefinitionKinds());
+        addTestCase("depth of field definitions", \testFieldDefinitionDepth());
+        addTestCase("kinds of columns", \testColumnKinds());
+        addTestCase("kinds of column values", \testColumnValueKinds());
+        addTestCase("values stored as null", \testValuesStoredAsNull());
 
         set_return_value(main());
     }
@@ -1294,7 +1306,353 @@ public class ArrowIpcTest inherits QUnit::Test {
         });
     }
 
+    testTypeParameters() {
+        # the valid forms, and the type string that the schema returns
+        foreach list<string> pair in ((
+            ("timestamp", "timestamp[us]"),
+            ("timestamp[s]", "timestamp[s]"),
+            ("timestamp[ns,tz=UTC]", "timestamp[ns, tz=UTC]"),
+            ("timestamp[ms, tz=+01:00]", "timestamp[ms, tz=+01:00]"),
+            ("time32", "time32[ms]"),
+            ("time64", "time64[us]"),
+            ("duration", "duration[us]"),
+            ("decimal128", "decimal128(38, 10)"),
+            ("decimal256", "decimal256(76, 20)"),
+            ("decimal128(18,4)", "decimal128(18, 4)"),
+            ("decimal128( 18 , 4 )", "decimal128(18, 4)"),
+        )) {
+            ArrowSchema schema(({"name": "c", "type": pair[0]},));
+            assertEq(pair[1], schema.info().fields[0].type, pair[0]);
+        }
+
+        # units that the type does not have
+        foreach string type in ("timestamp[]", "timestamp[m]", "timestamp[usec]", "time32[us]", "time32[ns]",
+                "time64[s]", "time64[ms]", "duration[]", "duration[min]") {
+            checkTypeError(type, "invalid time unit");
+        }
+
+        # missing brackets, text after the closing bracket, and other forms that are not complete
+        foreach string type in ("timestamp[us", "timestamp[us]x", "timestamp[us, UTC]", "timestamp[us,]", "time32[ms",
+                "time64[us] ", "duration[s]]", "decimal128(18, 2", "decimal128(18, 2)x", "decimal256(18)",
+                "fixed_size_binary[4", "fixed_size_binary[4]x", "fixed_size_list[2]]") {
+            checkTypeError(type, "malformed");
+        }
+
+        # numbers that are not 32-bit integers
+        foreach string type in ("decimal128(, 2)", "decimal128(18, )", "decimal128(18.5, 2)", "decimal256(18, 2, 1)",
+                "decimal128(4294967314, 2)", "fixed_size_binary[]", "fixed_size_binary[4x]",
+                "fixed_size_binary[4294967300]", "fixed_size_list[two]", "fixed_size_list[99999999999999999999]") {
+            checkTypeError(type, "invalid parameter");
+        }
+
+        # other names
+        foreach string type in ("timestamps", "time32x[ms]", "decimal128[18, 2]", "fixed_size_binary(4)") {
+            checkTypeError(type, "unknown Arrow type name");
+        }
+        foreach string type in ("fixed_size_binary", "fixed_size_list") {
+            checkTypeError(type, "requires a size");
+        }
+    }
+
+    testTypeLimits() {
+        foreach string type in ("decimal128(1, 0)", "decimal128(38, 38)", "decimal128(38, -38)", "decimal256(1, 0)",
+                "decimal256(76, 76)", "decimal256(76, -76)", "fixed_size_binary[1]", "fixed_size_binary[268435455]",
+                "fixed_size_list[1]", "fixed_size_list[2147483647]") {
+            ArrowSchema schema(({"name": "c", "type": type},));
+            assertEq(type, schema.info().fields[0].type, type);
+        }
+
+        foreach string type in ("decimal128(0, 0)", "decimal128(-1, 0)", "decimal128(39, 0)", "decimal256(0, 0)",
+                "decimal256(77, 0)") {
+            checkTypeError(type, "invalid decimal[0-9]+ precision");
+        }
+        foreach string type in ("decimal128(38, 39)", "decimal128(38, -39)", "decimal256(76, 77)",
+                "decimal256(76, -77)") {
+            checkTypeError(type, "invalid decimal[0-9]+ scale");
+        }
+        foreach string type in ("fixed_size_binary[-1]", "fixed_size_binary[268435456]") {
+            checkTypeError(type, "invalid fixed_size_binary size");
+        }
+        checkTypeError("fixed_size_list[-1]", "invalid fixed_size_list size");
+    }
+
+    testDecimalScales() {
+        foreach string type in ("decimal128(38, 2)", "decimal256(76, 2)") {
+            ArrowSchema schema(({"name": "c", "type": type},));
+            ArrowRecordBatch batch(schema, {"c": ("12.50", "0.00", 7)});
+            list<auto> column = batch.column("c");
+            assertEq(12.5n, column[0], type);
+            assertEq(0n, column[1], type);
+            assertEq(7n, column[2], type);
+            # more digits after the decimal point than the column has
+            assertThrows("ARROW-TYPE-ERROR", "failed to rescale", sub () {
+                ArrowRecordBatch bad(schema, {"c": ("1.234",)});
+            }, NOTHING, type);
+        }
+    }
+
+    testNullValueSize() {
+        # null values are stored with the size of the type
+        {
+            ArrowSchema schema((
+                {"name": "a", "type": "fixed_size_binary[4]"},
+                {"name": "b", "type": "fixed_size_list[3]", "children": ({"name": "item", "type": "int32"},)},
+            ));
+            ArrowRecordBatch batch(schema, {"a": (NOTHING, <01020304>), "b": ((1, 2, 3), NOTHING)});
+            assertEq((NOTHING, <01020304>), batch.column("a"));
+            assertEq(((1, 2, 3), NOTHING), batch.column("b"));
+        }
+
+        # a null value that would need more than the maximum is refused before anything is stored
+        hash<auto> item = {"name": "item", "type": "fixed_size_list[2147483647]"};
+        assertThrows("ARROW-BUILD-ERROR", "row 0 of column 'c'.*need more than the maximum", sub () {
+            ArrowSchema schema(({"name": "c", "type": "fixed_size_list[2147483647]"},));
+            ArrowRecordBatch batch(schema, {"c": (NOTHING,)});
+        });
+        assertThrows("ARROW-BUILD-ERROR", "row 0 of column 'c'.*need more than the maximum", sub () {
+            ArrowSchema schema(({"name": "c", "type": "struct", "children": (item,)},));
+            ArrowRecordBatch batch(schema, {"c": (NOTHING,)});
+        });
+    }
+
+    testTypeRoundTrip() {
+        hash<auto> item = {"name": "item", "type": "int32"};
+        hash<auto> key = {"name": "key", "type": "utf8"};
+        date d = 2026-01-02T03:04:05.123456Z;
+        checkTypeRoundTrip("bool", (True, NOTHING, False));
+        checkTypeRoundTrip("int8", (-128, NOTHING, 127));
+        checkTypeRoundTrip("int16", (-32768, NOTHING, 32767));
+        checkTypeRoundTrip("int32", (-2147483648, NOTHING, 2147483647));
+        checkTypeRoundTrip("int64", (-1, NOTHING, 9223372036854775807));
+        checkTypeRoundTrip("uint8", (0, NOTHING, 255));
+        checkTypeRoundTrip("uint16", (0, NOTHING, 65535));
+        checkTypeRoundTrip("uint32", (0, NOTHING, 4294967295));
+        checkTypeRoundTrip("uint64", (0, NOTHING, 18446744073709551615n));
+        checkTypeRoundTrip("float16", (1.5, NOTHING, -0.25));
+        checkTypeRoundTrip("float32", (1.5, NOTHING, -0.25));
+        checkTypeRoundTrip("float64", (1.5, NOTHING, 0.1));
+        checkTypeRoundTrip("utf8", ("", NOTHING, "gr\u00fcn"));
+        checkTypeRoundTrip("large_utf8", ("a longer string", NOTHING, "b"));
+        checkTypeRoundTrip("binary", (<00>, NOTHING, <0102030405060708>));
+        checkTypeRoundTrip("large_binary", (<00>, NOTHING, <0102030405060708>));
+        checkTypeRoundTrip("fixed_size_binary[2]", (<0001>, NOTHING, <ff00>));
+        checkTypeRoundTrip("date32", (d, NOTHING, d));
+        checkTypeRoundTrip("date64", (d, NOTHING, d));
+        checkTypeRoundTrip("timestamp[s]", (d, NOTHING, d));
+        checkTypeRoundTrip("timestamp[ms]", (d, NOTHING, d));
+        checkTypeRoundTrip("timestamp[us, tz=UTC]", (d, NOTHING, 1960-01-01T00:00:00.5Z));
+        checkTypeRoundTrip("timestamp[ns]", (d, NOTHING, d));
+        checkTypeRoundTrip("time32[s]", (d, NOTHING, d));
+        checkTypeRoundTrip("time32[ms]", (d, NOTHING, d));
+        checkTypeRoundTrip("time64[us]", (d, NOTHING, d));
+        checkTypeRoundTrip("time64[ns]", (d, NOTHING, d));
+        checkTypeRoundTrip("duration[s]", (5s, NOTHING, 90m));
+        checkTypeRoundTrip("duration[us]", (250ms, NOTHING, 5s));
+        checkTypeRoundTrip("decimal128(10, 2)", (12.5n, NOTHING, -99999999.99n));
+        checkTypeRoundTrip("decimal256(60, 4)", (12.5n, NOTHING, 0n));
+        checkTypeRoundTrip("null", (NOTHING, NOTHING, NOTHING));
+        checkTypeRoundTrip("struct", ({"item": 1, "key": "a"}, NOTHING, {"item": 2, "key": "b"}), (item, key));
+        checkTypeRoundTrip("list", ((1, 2), NOTHING, (3,)), (item,));
+        checkTypeRoundTrip("large_list", ((1, 2), NOTHING, (3,)), (item,));
+        checkTypeRoundTrip("fixed_size_list[2]", ((1, 2), NOTHING, (3, 4)), (item,));
+        checkTypeRoundTrip("map", ({"a": 1, "b": 2}, NOTHING, {"c": 3}), (key, item));
+    }
+
+    testOtherBinaryData() {
+        ArrowSchema schema(createSimpleFields());
+        foreach binary data in ((binary(), binary("this text is not Arrow IPC data"))) {
+            assertThrows("ARROW-IPC-ERROR", sub () { ArrowSchema bad(data); });
+            assertThrows("ARROW-IPC-ERROR", sub () { ArrowIpc::readSchema(data); });
+            assertThrows("ARROW-IPC-ERROR", sub () { ArrowIpc::readSchemaPayload(data); });
+            assertThrows("ARROW-IPC-ERROR", sub () { ArrowRecordBatch bad(schema, data, binary()); });
+            assertThrows("ARROW-IPC-ERROR", sub () { ArrowIpc::readRecordBatch(schema, data, binary()); });
+        }
+    }
+
+    testValueLimits() {
+        # Arrow strings are always in UTF-8
+        foreach string type in ("utf8", "large_utf8") {
+            ArrowSchema schema(({"name": "c", "type": type},));
+            string str = convert_encoding("gr\u00fcn", "ISO-8859-1");
+            checkRoundTrip(schema, {"c": (str,)}, type);
+            ArrowRecordBatch batch(schema, {"c": (str,)});
+            assertEq("gr\u00fcn", batch.column("c")[0], type);
+        }
+
+        # more digits than the precision
+        foreach string type in ("decimal128(5, 2)", "decimal256(5, 2)") {
+            ArrowSchema schema(({"name": "c", "type": type},));
+            ArrowRecordBatch batch(schema, {"c": (999.99n, -999.99n)});
+            assertEq((999.99n, -999.99n), batch.column("c"), type);
+            assertThrows("ARROW-TYPE-ERROR", "more digits than the precision 5", sub () {
+                ArrowRecordBatch bad(schema, {"c": (1000,)});
+            }, NOTHING, type);
+        }
+
+        # a duration that is not a time of day
+        foreach string type in ("time32[s]", "time64[us]") {
+            ArrowSchema schema(({"name": "c", "type": type},));
+            foreach date value in ((25h, -1s)) {
+                assertThrows("ARROW-TYPE-ERROR", "row 0 of column 'c' is not a time of day", sub () {
+                    ArrowRecordBatch bad(schema, {"c": (value,)});
+                }, NOTHING, type);
+            }
+        }
+    }
+
+    testFieldDefinitionKinds() {
+        assertThrows("ARROW-SCHEMA-ERROR", "field definition 1 must be a hash", sub () {
+            ArrowSchema schema(({"name": "a", "type": "int32"}, "a longer string"));
+        });
+        assertThrows("ARROW-SCHEMA-ERROR", "field definition 0 must be a hash", sub () {
+            ArrowSchema schema((1,));
+        });
+        assertThrows("ARROW-SCHEMA-ERROR", "field definition 0 must be a hash", sub () {
+            ArrowSchema schema(((1, 2),));
+        });
+        assertThrows("ARROW-SCHEMA-ERROR", "'metadata' of field 'a' must be a hash", sub () {
+            ArrowSchema schema(({"name": "a", "type": "int32", "metadata": "a longer string"},));
+        });
+        assertThrows("ARROW-SCHEMA-ERROR", "'children' of field 'a' must be a list", sub () {
+            ArrowSchema schema(({"name": "a", "type": "struct", "children": {"name": "b", "type": "int32"}},));
+        });
+
+        hash<auto> child = {"name": "b", "type": "int32"};
+        foreach string type in ("struct", "list", "large_list", "fixed_size_list[2]", "map") {
+            assertThrows("ARROW-SCHEMA-ERROR", "child 0 of field 'a' must be a hash", sub () {
+                ArrowSchema schema(({"name": "a", "type": type, "children": ("a longer string", child)},));
+            }, NOTHING, type);
+        }
+        foreach string type in ("struct", "map") {
+            assertThrows("ARROW-SCHEMA-ERROR", "child 1 of field 'a' must be a hash", sub () {
+                ArrowSchema schema(({"name": "a", "type": type, "children": (child, (1, 2))},));
+            }, NOTHING, type);
+        }
+
+        # members without a value are the same as missing ones
+        ArrowSchema schema(({"name": "a", "type": "int32", "metadata": NOTHING, "children": NULL},));
+        assertEq(("a",), schema.fieldNames());
+    }
+
+    testFieldDefinitionDepth() {
+        ArrowSchema schema((createNestedField(128),));
+        assertEq(("f",), schema.fieldNames());
+        assertThrows("ARROW-SCHEMA-ERROR", "deeper than the maximum of 128 levels", sub () {
+            ArrowSchema deep((createNestedField(129),));
+        });
+    }
+
+    testColumnKinds() {
+        ArrowSchema schema(createSimpleFields());
+        assertThrows("ARROW-SCHEMA-ERROR", "column 'name' must be a list", sub () {
+            ArrowRecordBatch batch(schema, {"id": (1,), "name": "a longer string"});
+        });
+        assertThrows("ARROW-SCHEMA-ERROR", "column 'id' must be a list", sub () {
+            ArrowRecordBatch batch(schema, {"id": {"a": 1}, "name": ("a",)});
+        });
+        assertThrows("ARROW-SCHEMA-ERROR", "missing column 'name'", sub () {
+            ArrowRecordBatch batch(schema, {"id": (1,), "name": NOTHING});
+        });
+    }
+
+    testColumnValueKinds() {
+        foreach string type in ("binary", "large_binary", "fixed_size_binary[2]") {
+            checkValueError(type, "a longer string", "a binary");
+            checkValueError(type, "ab", "a binary");
+            checkValueError(type, 2026-01-02, "a binary");
+            checkValueError(type, 1.5n, "a binary");
+            checkValueError(type, {"a": 1}, "a binary");
+        }
+        foreach string type in ("date32", "date64", "timestamp[us]", "time32[ms]", "time64[us]", "duration[us]") {
+            checkValueError(type, "2026-01-02T00:00:00", "a date");
+            checkValueError(type, "2026", "a date");
+            checkValueError(type, <abcd>, "a date");
+            checkValueError(type, 1.5n, "a date");
+            checkValueError(type, (1, 2), "a date");
+        }
+
+        hash<auto> child = {"name": "item", "type": "int32"};
+        checkValueError("struct", (1, 2), "a hash", (child,));
+        checkValueError("struct", "a longer string", "a hash", (child,));
+        checkValueError("map", (1, 2), "a hash", (child, child));
+        foreach string type in ("list", "large_list", "fixed_size_list[1]") {
+            checkValueError(type, {"a": 1}, "a list", (child,));
+            checkValueError(type, "a longer string", "a list", (child,));
+        }
+
+        # a value in a nested value gives the row and the column of the outer value
+        checkValueError("list", ("a longer string",), "a date", ({"name": "item", "type": "date32"},));
+        checkValueError("struct", {"d": "a longer string"}, "a binary", ({"name": "d", "type": "binary"},));
+
+        # the same with rows
+        ArrowSchema schema(({"name": "c", "type": "date32"},));
+        assertThrows("ARROW-TYPE-ERROR", "row 1 of column 'c' must be a date", sub () {
+            ArrowRecordBatch batch(schema, ({"c": 2026-01-02, "n": 1}, {"c": "a longer string", "n": 1}));
+        });
+    }
+
+    testValuesStoredAsNull() {
+        foreach string type in ("binary", "date32", "timestamp[us]", "duration[us]") {
+            ArrowSchema schema(({"name": "c", "type": type},));
+            # the last integer has more than 48 bits
+            ArrowRecordBatch batch(schema, {"c": (NOTHING, NULL, True, 5, 1.5, 4611686018427387904)});
+            list<auto> column = batch.column("c");
+            assertEq(6, column.size(), type);
+            foreach auto value in (column) {
+                assertEq(NOTHING, value, sprintf("%s row %d", type, $#));
+            }
+        }
+    }
+
     # --- Helpers ---
+
+    # Checks a column type with values and without rows
+    private checkTypeRoundTrip(string type, auto values, *list<auto> children) {
+        ArrowSchema schema(({"name": "c", "type": type, "children": children},));
+        checkRoundTrip(schema, {"c": values}, type);
+        checkRoundTrip(schema, {"c": ()}, type + " without rows");
+    }
+
+    # Writes a batch and its schema as IPC data and compares what each way to read them returns
+    private checkRoundTrip(ArrowSchema schema, hash<auto> columns, string name) {
+        ArrowRecordBatch batch(schema, columns);
+        hash<auto> expected = batch.toColumns();
+        binary schema_data = ArrowIpc::writeSchema(schema);
+        ArrowSchema schema1(schema_data);
+        ArrowSchema schema2 = ArrowIpc::readSchema(schema_data);
+        ArrowSchema schema3 = ArrowIpc::readSchemaPayload(ArrowIpc::writeSchemaPayload(schema));
+        foreach ArrowSchema other in ((schema1, schema2, schema3)) {
+            assertEq(schema.info().fields[0].type, other.info().fields[0].type, name);
+        }
+        hash<auto> ipc = batch.toIpc();
+        ArrowRecordBatch batch1(schema1, ipc.data_header, ipc.data_body);
+        ArrowRecordBatch batch2 = ArrowIpc::readRecordBatch(schema3, ipc.data_header, ipc.data_body);
+        assertEq(expected, batch1.toColumns(), name);
+        assertEq(expected, batch2.toColumns(), name);
+    }
+
+    # Checks the exception for a type string
+    private checkTypeError(string type, string expected) {
+        assertThrows("ARROW-TYPE-ERROR", expected, sub () {
+            ArrowSchema schema(({"name": "c", "type": type},));
+        }, NOTHING, type);
+    }
+
+    # Checks the exception for a value in the second row of a column that cannot take it
+    private checkValueError(string type, auto value, string expected, *list<auto> children) {
+        ArrowSchema schema(({"name": "c", "type": type, "children": children},));
+        assertThrows("ARROW-TYPE-ERROR", sprintf("row 1 of column 'c' must be %s; got type", expected), sub () {
+            ArrowRecordBatch batch(schema, {"c": (NOTHING, value)});
+        }, NOTHING, sprintf("%s: %s", type, value.type()));
+    }
+
+    # Returns a field definition with the given number of levels
+    private hash<auto> createNestedField(int depth) {
+        if (depth == 1) {
+            return {"name": "f", "type": "int32"};
+        }
+        return {"name": "f", "type": "struct", "children": (createNestedField(depth - 1),)};
+    }
 
     private auto createSimpleFields() {
         return (

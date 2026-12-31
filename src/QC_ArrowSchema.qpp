@@ -163,7 +163,10 @@ ArrowSchema::constructor(binary ipc_schema) [flags=NAMED_ARGS] {
 /** @param fields a list of @ref ArrowFieldInfo hashdecls describing each field
     @param metadata optional schema-level metadata key-value pairs (e.g. \c {"source": "etl-pipeline"})
 
-    @throw ARROW-SCHEMA-ERROR if the field definitions are invalid
+    @throw ARROW-SCHEMA-ERROR if the field definitions are invalid: a field definition or a child field that is not a
+        hash, \c "children" that is not a list, \c "metadata" that is not a hash, a missing name or type, or fields
+        nested deeper than 128 levels
+    @throw ARROW-TYPE-ERROR if a type string is unknown or malformed or has invalid parameters; see @ref grpcarrowtypes
 
     @par Example:
     @code{.py}

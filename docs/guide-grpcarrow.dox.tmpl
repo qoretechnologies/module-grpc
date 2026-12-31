@@ -72,6 +72,47 @@
     |\c "large_list"|One child named \c "item"|\c list
     |\c "map"|Two children: \c "key" and \c "value"|\c hash
 
+    <b>Parameters of types</b>:
+    |!Type|!Parameters
+    |\c "decimal128(P, S)"|P from 1 to 38, S from -38 to 38; without parameters: \c "decimal128(38, 10)"
+    |\c "decimal256(P, S)"|P from 1 to 76, S from -76 to 76; without parameters: \c "decimal256(76, 20)"
+    |\c "fixed_size_binary[N]"|N from 0 to 268435455
+    |\c "fixed_size_list[N]"|N from 0 to 2147483647
+    |\c "timestamp", \c "time64", \c "duration"|the unit \c us without parameters
+    |\c "time32"|the unit \c ms without parameters
+
+    A type string with other parameters, with a unit that the type does not have, or with text after the closing
+    bracket raises an \c ARROW-TYPE-ERROR exception.
+
+    @section grpcarrowvalues Values of Columns
+
+    The values given for a column are converted to the Arrow type of the column; \c NOTHING and \c NULL are stored as
+    null in a column of any type.  The values of nested types follow the same rules:
+
+    |!Arrow Type|!Values
+    |boolean, integer and floating-point types|any value; it is converted as in %Qore
+    |string types|any value; it is converted to a string in UTF-8
+    |decimal types|any value whose string form is a decimal number with at most P digits, such as \c "12.50"
+    |binary types|\c binary; \c bool, \c int, \c float and \c char values are stored as null
+    |date, time, timestamp and duration types|\c date; \c bool, \c int, \c float and \c char values are stored as null
+    |\c "struct", \c "map"|\c hash
+    |\c "list", \c "large_list", \c "fixed_size_list[N]"|\c list
+    |\c "null"|any value; it is stored as null
+
+    A value of another type raises an \c ARROW-TYPE-ERROR exception that gives the column, the row (the first row is
+    0), the type expected and the type found.  Strings are not converted to dates or binary values.
+
+    A null value of a type with a fixed size, such as \c "fixed_size_list[N]", takes as much memory as another value;
+    a null value of a type without a fixed size counts as 8 bytes.
+    If the null values of a column would need more than 2147483647 bytes, an \c ARROW-BUILD-ERROR exception is raised.
+
+    @section grpcarrowcheck Checks of Data Read
+
+    A record batch read from binary data is checked completely before it is returned: the lengths, offsets and
+    dictionary indexes, that strings are valid UTF-8, that decimal values fit the precision of their column, and that
+    times are within one day.  The fields of a schema read from binary data have the same limits as those in field
+    definitions, also the limit of 128 nested levels.  Invalid data raises an \c ARROW-IPC-ERROR exception.
+
     @section grpcarrowworkflow Arrow Flight Workflow
 
     A typical Arrow Flight data exchange follows this pattern:
@@ -137,6 +178,6 @@ for (hash<auto> trade in trades) {
     |\c ARROW-IPC-ERROR|IPC deserialization failed (corrupt or invalid binary data)
     |\c ARROW-SCHEMA-ERROR|Schema definition invalid, or column data does not match the schema
     |\c ARROW-BUILD-ERROR|Data cannot be converted to the declared Arrow type
-    |\c ARROW-TYPE-ERROR|Unknown or unsupported Arrow type string
+    |\c ARROW-TYPE-ERROR|Unknown or unsupported Arrow type string, or a value of a type that its column cannot take
     |\c ARROW-COLUMN-ERROR|Column name not found or index out of range
 */
