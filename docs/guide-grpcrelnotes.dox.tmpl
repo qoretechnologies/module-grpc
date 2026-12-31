@@ -6,6 +6,9 @@
 
     @section grpc_v1_1_1 grpc Module Version 1.1.1
     - the version that the module reports is the version of its build
+    - <b>Upgrade note:</b> date and timestamp columns of Arrow record batches take absolute dates only, and duration
+      columns take relative dates only: code that writes the other kind gets an \c ARROW-TYPE-ERROR exception (see
+      @ref grpcarrowvalues)
 
     @section grpc_v1_1_0 grpc Module Version 1.1.0
     - @ref Qore::Grpc::ArrowSchema "ArrowSchema" and @ref Qore::Grpc::ArrowRecordBatch "ArrowRecordBatch" check the
