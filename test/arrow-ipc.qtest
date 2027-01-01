@@ -63,6 +63,17 @@ public class ArrowIpcTest inherits QUnit::Test {
         + <00000400080000000400000000000000>;
     const ManyRowsHeader = <140000000000000000000a000e000600050008000a000000000304001000000000000a0014000c00>
         + <040008000a000000140000000c00000000000000000100000000000000000000>;
+    # ZSTD-compressed record batch made with Arrow 23.0.1 C++ (arrow::ipc::GetRecordBatchPayload with
+    # arrow::Compression::ZSTD and min_space_savings = 0.0): two non-nullable int64 columns "a" (0..63) and "b"
+    # (0, 10, ..., 630), two 512-byte uncompressed buffers = 1024 bytes cumulative
+    const CompressedBatchHeader = "FAAAAAAAAAAMABgABgAFAAgADAAMAAAAAAMEABwAAAA4AQAAAAAAAAAAAAAMAB4AEAAEAAgADAAMAAAAcAAAACQ"
+        + "AAAAYAAAAQAAAAAAAAAAAAAAAAAAGAAgABwAGAAAAAAAAAQQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABkAAAAAAAAAGgAAAAAAAAAA"
+        + "AAAAAAAAABoAAAAAAAAAMoAAAAAAAAAAAAAAAIAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAA==";
+    const CompressedBatchBody = "AAIAAAAAAAAotS/9YAABlQIAYkgSCBD4bAYfq0wB/17eXd1c3FvbWtpZ2VjYV9dW1lXVVNRT01LSUdFQ0E/PTs5"
+        + "NzUzMS8tKyknJSMhHx0bGRcVExEPDQsJBwUDA7z9UAgADAQAAAAAAAgAAAAAAACi1L/1gAAHFBQBEBgAACgAUAB4AKAAyADwARgBQAFoA"
+        + "ZABuAHgAggCMAJYAoACqALQAvgDIANIA3ADmAPAA+gAEAQAOGCIsNkBKVF5ocnyGkJqkrrjCzNbg6vT+CAISHCYwOkROWGJsdgIAAAAAAA"
+        + "A/IODXWfJlliVfZlnyZZbFwMyy5MssS77MssiXWZZ8mWXJl1mWfJllyZdZFppvyZrDbbTRRhtttNFGG+1oo4022mijjTbaaKONNtpoo402"
+        + "2mDbAAAAAAAA";
 
     constructor() : Test("ArrowIpcTest", "1.0") {
         # ArrowSchema tests
@@ -145,6 +156,7 @@ public class ArrowIpcTest inherits QUnit::Test {
         addTestCase("binary data that is not IPC data", \testOtherBinaryData());
         addTestCase("limits of data read", \testReadLimits());
         addTestCase("limits of prepared data read", \testPreparedReadLimits());
+        addTestCase("limits of compressed data read", \testCompressedReadLimits());
         addTestCase("limits of data read as ColumnarResult", \testColumnarReadLimits());
         addTestCase("values within the limits of their column", \testValueLimits());
         addTestCase("kinds of field definitions", \testFieldDefinitionKinds());
@@ -824,6 +836,17 @@ public class ArrowIpcTest inherits QUnit::Test {
         checkDateRefused("duration[ns]", 2562048h);
         checkDateRefused("duration[ns]", -2562048h);
         assertEq((9223372800000000,), getStoredDurations("duration[us]", (2562048h,)), "duration[us]");
+        # INT64_MAX - 1 and INT64_MIN + 1 fit in duration[us]; the exact endpoints are refused because
+        # getRelativeMicroseconds() saturates overflowing durations to those same values
+        date max_us_minus_1 = days(106751991) + microseconds(14454775806);
+        date max_us = days(106751991) + microseconds(14454775807);
+        date min_us_plus_1 = days(-106751991) + microseconds(-14454775807);
+        date min_us = days(-106751991) + microseconds(-14454775808);
+        ArrowSchema dur_us_schema(({"name": "c", "type": "duration[us]"},));
+        ArrowRecordBatch dur_us_batch(dur_us_schema, {"c": (max_us_minus_1, min_us_plus_1)});
+        assertEq(2, dur_us_batch.numRows(), "duration[us] near endpoints stored");
+        checkDateRefused("duration[us]", max_us);
+        checkDateRefused("duration[us]", min_us);
         checkDateRefused("duration[us]", years(300000));
         checkDateRefused("duration[us]", years(-300000));
         checkDateRefused("duration[ms]", years(300000000));
@@ -1714,6 +1737,48 @@ public class ArrowIpcTest inherits QUnit::Test {
         assertThrows("ARROW-IPC-ERROR", "more than the maximum of 1000 bytes", sub () { less.toRows(); });
     }
 
+    testCompressedReadLimits() {
+        ArrowSchema schema((
+            {"name": "a", "type": "int64", "nullable": False},
+            {"name": "b", "type": "int64", "nullable": False},
+        ));
+        binary header = parse_base64_string(CompressedBatchHeader);
+        binary body = parse_base64_string(CompressedBatchBody);
+        list<int> expected_a = xrange(64);
+        list<int> expected_b = map $1 * 10, xrange(64);
+
+        # 0 disables the uncompressed limit; skip only if this build's Arrow lacks ZSTD codec support
+        ArrowRecordBatch unlimited;
+        try {
+            unlimited = ArrowIpc::readRecordBatch(schema, header, body,
+                <ArrowReadOptions>{"max_uncompressed_size": 0});
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err == "ARROW-IPC-ERROR" && ex.desc =~ /not built|NotImplemented|unsupported/i) {
+                testSkip("this build's Arrow lacks ZSTD codec support");
+            }
+            rethrow;
+        }
+        assertEq(expected_a, unlimited.column("a"));
+        assertEq(expected_b, unlimited.column("b"));
+
+        # exact cumulative uncompressed limit across both 512-byte buffers (1024 bytes)
+        ArrowRecordBatch exact = ArrowIpc::readRecordBatch(schema, header, body,
+            <ArrowReadOptions>{"max_uncompressed_size": 1024});
+        assertEq(expected_a, exact.column("a"));
+        assertEq(expected_b, exact.column("b"));
+
+        # one byte below the cumulative limit: first buffer (512) fits, second (512) exceeds remaining 511
+        assertThrows("ARROW-IPC-ERROR", "exceeds the maximum size", sub () {
+            ArrowIpc::readRecordBatch(schema, header, body, <ArrowReadOptions>{"max_uncompressed_size": 1023});
+        });
+
+        # a subsequent read on the same thread succeeds after the failed read (thread-local budget was reset)
+        ArrowRecordBatch after_fail = ArrowIpc::readRecordBatch(schema, header, body,
+            <ArrowReadOptions>{"max_uncompressed_size": 1024});
+        assertEq(expected_a, after_fail.column("a"));
+        assertEq(expected_b, after_fail.column("b"));
+    }
+
     testColumnarReadLimits() {
         if (!ArrowRecordBatch::supportsColumnarResult()) {
             testSkip("this build has no ColumnarResult support");
@@ -1739,23 +1804,24 @@ public class ArrowIpcTest inherits QUnit::Test {
         ArrowRecordBatch less = readWithLimit(schema1, ipc, 145);
         assertThrows("ARROW-IPC-ERROR", "more than the maximum of 145 bytes", sub () { less.toColumnarResult(); });
 
-        # the integers of a list are copied (two list nodes: outer + inner = 128, plus 128 for values = 256)
+        # the integers of a list are copied (256 bytes with C Data interop, 192 bytes through arrayToList())
         ArrowSchema schema2(({"name": "l", "type": "list", "children": ({"name": "n", "type": "int64"},)},));
         ipc = new ArrowRecordBatch(schema2, {"l": ((1, 140737488355328, NOTHING),)}).toIpc();
         result = readWithLimit(schema2, ipc, 256).toColumnarResult();
         assertEq("object", result.type());
-        less = readWithLimit(schema2, ipc, 255);
-        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 255 bytes", sub () { less.toColumnarResult(); });
+        less = readWithLimit(schema2, ipc, 191);
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 191 bytes", sub () { less.toColumnarResult(); });
 
-        # zero-row nested struct columns are charged per nested column in toColumnarResult()
+        # zero-row nested struct columns are charged in toColumnarResult() (over 1000 bytes with C Data interop,
+        # 64 bytes through arrayToList())
         list<hash<auto>> nested_fields = map ("name": sprintf("f_%02d", $1), "type": "utf8"), xrange(10);
         ArrowSchema nested_schema(({"name": "s", "type": "struct", "children": nested_fields},));
         hash<ArrowIpcData> nested_ipc = new ArrowRecordBatch(nested_schema, {"s": ()}).toIpc();
         ArrowRecordBatch nested_default = ArrowIpc::readRecordBatch(nested_schema, nested_ipc.data_header,
             nested_ipc.data_body);
         assertEq("object", nested_default.toColumnarResult().type());
-        ArrowRecordBatch nested_small = readWithLimit(nested_schema, nested_ipc, 100);
-        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 100 bytes", sub () {
+        ArrowRecordBatch nested_small = readWithLimit(nested_schema, nested_ipc, 63);
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 63 bytes", sub () {
             nested_small.toColumnarResult();
         });
     }
