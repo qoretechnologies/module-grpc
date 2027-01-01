@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 include /usr/share/dpkg/architecture.mk
+include /usr/share/dpkg/pkg-info.mk
 
 builddir = obj-$(DEB_HOST_GNU_TYPE)
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
@@ -68,6 +69,7 @@ ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS) $(DEB_BUILD_PROFILES)))
 	cd $(builddir)/package-tests && \
 		QORE_GRPC_TEST_MODULE_DIR=$(CURDIR)/$(builddir) \
 		QORE_GRPC_TEST_QMOD_DIR=$(CURDIR)/$(builddir)/qlib-qmod \
+		QORE_GRPC_TEST_VERSION=$(firstword $(subst ~, ,$(DEB_VERSION_UPSTREAM))) \
 		$(CURDIR)/debian/tests/run-suites
 	qore-data-provider-i18n --no-color --check-source-tree --require-standard-locales \
 		--require-complete-locales --output $(CURDIR)/qlib

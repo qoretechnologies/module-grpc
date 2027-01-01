@@ -126,6 +126,7 @@ mkdir -p build/package-tests
 cp -a test build/package-tests/
 export QORE_GRPC_TEST_MODULE_DIR="$PWD/build"
 export QORE_GRPC_TEST_QMOD_DIR="$PWD/build/qlib-qmod"
+export QORE_GRPC_TEST_VERSION="%{version}"
 (
   cd build/package-tests
   python3 -m grpc_tools.protoc -Itest --python_out=test/interop \

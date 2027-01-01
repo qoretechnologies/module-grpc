@@ -177,8 +177,14 @@ public class GrpcTest inherits QUnit::Test {
         set_return_value(main());
     }
 
-    # the module reports the version that CMakeLists.txt gives to its build
+    # the module reports the version of its build: a package build gives it in QORE_GRPC_TEST_VERSION, as it runs the
+    # tests without the source tree; otherwise it is the one in CMakeLists.txt
     testModuleVersion() {
+        *string version = ENV.QORE_GRPC_TEST_VERSION;
+        if (version.val()) {
+            assertEq(version, get_module_hash().grpc.version, "version of the package");
+            return;
+        }
         string cmake = File::readTextFile(test_dir + "/../CMakeLists.txt");
         *string major = (cmake =~ x/set\(VERSION_MAJOR ([0-9]+)\)/)[0];
         *string minor = (cmake =~ x/set\(VERSION_MINOR ([0-9]+)\)/)[0];

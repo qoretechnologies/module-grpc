@@ -28,7 +28,7 @@
 
 %requires(reexport) DataProvider
 %requires(reexport) ConnectionProvider >= 3.5
-%requires grpc
+%requires grpc >= 1.1.1
 %requires GrpcUtil >= 1.6
 
 module ArrowFlightDataProvider {

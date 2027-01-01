@@ -15,4 +15,7 @@ done)
 test -n "$module_dir"
 export QORE_GRPC_TEST_MODULE_DIR="$module_dir"
 export QORE_GRPC_TEST_QMOD_DIR="$module_dir"
+# The version of the module is that of the package without the suffix of a snapshot.
+package_version=$(dpkg-query -W -f '${source:Upstream-Version}' qore-grpc-module)
+export QORE_GRPC_TEST_VERSION="${package_version%%~*}"
 exec ./run-suites
