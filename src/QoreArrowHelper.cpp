@@ -173,22 +173,25 @@ static bool getSecondsOfDay(const qore_tm& info, const char* column, size_t row,
     return true;
 }
 
+//! Days from 1970-01-01 to the given date of the proleptic Gregorian calendar (H. Hinnant's days_from_civil())
+static constexpr int64_t daysFromCivil(int64_t y, int64_t m, int64_t d) {
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const int64_t yoe = y - era * 400;
+    const int64_t doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+static_assert(daysFromCivil(1970, 1, 1) == 0, "1970-01-01");
+static_assert(daysFromCivil(1600, 1, 1) == -135140, "1600-01-01");
+static_assert(daysFromCivil(2300, 1, 1) == 120530, "2300-01-01");
+
 //! Gets the days since the Unix epoch of the date in its own time zone
-/** @return false if the year is out of the range of struct tm
-*/
-static bool getEpochDays(const DateTimeNode& dt, int64_t& days) {
+static int64_t getEpochDays(const DateTimeNode& dt) {
     qore_tm info;
     dt.getInfo(info);
-    int year;
-    if (__builtin_sub_overflow(info.year, 1900, &year)) {
-        return false;
-    }
-    struct tm tm_info = {};
-    tm_info.tm_year = year;
-    tm_info.tm_mon = info.month - 1;
-    tm_info.tm_mday = info.day;
-    days = static_cast<int64_t>(timegm(&tm_info)) / 86400;
-    return true;
+    return daysFromCivil(info.year, info.month, info.day);
 }
 
 //! Gets the time since the Unix epoch in the given unit
@@ -1828,12 +1831,11 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 return false;
             }
             if (dt) {
-                int64_t epoch_days;
                 if (dt->isRelative()) {
                     return raiseRelativeDate(*type, column, row, xsink);
                 }
-                if (!getEpochDays(*dt, epoch_days)
-                        || epoch_days < std::numeric_limits<int32_t>::min()
+                int64_t epoch_days = getEpochDays(*dt);
+                if (epoch_days < std::numeric_limits<int32_t>::min()
                         || epoch_days > std::numeric_limits<int32_t>::max()) {
                     return raiseDateRange(*type, column, row, xsink);
                 }
@@ -1849,13 +1851,12 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 return false;
             }
             if (dt) {
-                int64_t epoch_days;
                 if (dt->isRelative()) {
                     return raiseRelativeDate(*type, column, row, xsink);
                 }
+                int64_t epoch_days = getEpochDays(*dt);
                 int64_t ms;
-                if (!getEpochDays(*dt, epoch_days)
-                        || __builtin_mul_overflow(epoch_days, static_cast<int64_t>(86400000), &ms)) {
+                if (__builtin_mul_overflow(epoch_days, static_cast<int64_t>(86400000), &ms)) {
                     return raiseDateRange(*type, column, row, xsink);
                 }
                 status = static_cast<arrow::Date64Builder*>(builder)->Append(ms);

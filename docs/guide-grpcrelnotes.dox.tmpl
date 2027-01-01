@@ -25,6 +25,7 @@
     - durations keep their value in Arrow columns of every unit; durations stored in \c "duration[ms]",
       \c "duration[us]" or \c "duration[ns]" by an earlier version are twice as long and have to be written again;
       reading a duration with more than 2147483647 hours raises \c INVALID-DATE
+    - \c date32 and \c date64 columns store dates before 1900 on macOS
     - dates and durations that the type of their column cannot hold raise \c ARROW-TYPE-ERROR (see
       @ref grpcarrowvalues)
     - a string for a decimal column can have any encoding (converted to UTF-8 first, and the whole string must be a

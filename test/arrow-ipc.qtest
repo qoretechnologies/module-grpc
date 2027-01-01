@@ -830,6 +830,16 @@ public class ArrowIpcTest inherits QUnit::Test {
         checkDatesStored("date64", (base + years(6000000),));
         checkDateRefused("date64", base + years(300000000));
 
+        # dates before 1900 (including leap day 1600-02-29 and year 0001) and the 1900 boundary
+        foreach string type in ("date32", "date64") {
+            checkDatesStored(type, (
+                1899-12-31T00:00:00Z,
+                1900-01-01T00:00:00Z,
+                0001-01-01T00:00:00Z,
+                1600-02-29T00:00:00Z,
+            ));
+        }
+
         # 2562047 hours are the last whole hour in the range of the nanoseconds
         list<int> expected = (9223369200000000, -9223369200000000);
         assertEq(expected, getStoredDurations("duration[ns]", (2562047h, -2562047h)), "duration[ns]");
