@@ -30,7 +30,7 @@
 %requires AsyncSocketIo
 
 module GrpcUtil {
-    version = "1.5";
+    version = "1.6";
     desc = "Qore gRPC protocol module";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-grpc";
@@ -285,6 +285,10 @@ printf("Fields: %y\n", keys msg_schema.fields);
 */
 
 /** @page grpcutilreleasenotes GrpcUtil Release Notes
+
+    @section grpcutil_v1_6 GrpcUtil Module Version 1.6
+    - added @ref Grpc::GrpcChannel::getArrowReadOptions() "GrpcChannel::getArrowReadOptions()" and the
+      \c arrow_read_options channel option for Arrow record batch read limits
 
     @section grpcutil_v1_5 GrpcUtil Module Version 1.5
     - @ref Grpc::FlightProto::get() "FlightProto::get()" returns a new schema for each client and server; one schema for

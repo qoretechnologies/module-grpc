@@ -29,10 +29,10 @@
 %requires(reexport) DataProvider
 %requires(reexport) ConnectionProvider >= 3.5
 %requires grpc
-%requires GrpcUtil >= 1.4
+%requires GrpcUtil >= 1.6
 
 module ArrowFlightDataProvider {
-    version = "1.2";
+    version = "1.3";
     desc = "User module providing a data provider API for Arrow Flight services";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-grpc";
@@ -370,6 +370,11 @@ provider.getChildProvider("sales")
 */
 
 /** @page arrowflightdataproviderreleasenotes ArrowFlightDataProvider Release Notes
+
+    @section arrowflightdataprovider_v1_3 ArrowFlightDataProvider Module Version 1.3
+    - added \c arrow_max_uncompressed_size and \c arrow_max_converted_size options for Arrow record batch read
+      limits; limits returned by a subclass's \c getChannelOptions() apply to the connection's data provider as
+      well
 
     @section arrowflightdataprovider_v1_1 ArrowFlightDataProvider Module Version 1.1
     - @ref ArrowFlightDataProvider::FlightStreamErrorDataType "FlightStreamErrorDataType" has its fields \c err and
