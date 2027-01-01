@@ -25,6 +25,7 @@
 */
 
 #include "QoreArrowHelper.h"
+#include "grpc-module.h"
 
 #include <arrow/array.h>
 #include <arrow/builder.h>
@@ -170,6 +171,99 @@ static bool getSecondsOfDay(const qore_tm& info, const char* column, size_t row,
         return false;
     }
     return true;
+}
+
+//! Days from 1970-01-01 to the given date of the proleptic Gregorian calendar (H. Hinnant's days_from_civil())
+static constexpr int64_t daysFromCivil(int64_t y, int64_t m, int64_t d) {
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const int64_t yoe = y - era * 400;
+    const int64_t doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+static_assert(daysFromCivil(1970, 1, 1) == 0, "1970-01-01");
+static_assert(daysFromCivil(1600, 1, 1) == -135140, "1600-01-01");
+static_assert(daysFromCivil(2300, 1, 1) == 120530, "2300-01-01");
+
+//! Gets the days since the Unix epoch of the date in its own time zone
+static int64_t getEpochDays(const DateTimeNode& dt) {
+    qore_tm info;
+    dt.getInfo(info);
+    return daysFromCivil(info.year, info.month, info.day);
+}
+
+//! Gets the time since the Unix epoch in the given unit
+/** @return false if the value is out of the range of a 64-bit integer
+*/
+static bool getEpochValue(const DateTimeNode& dt, arrow::TimeUnit::type unit, int64_t& value) {
+    __int128 secs = dt.getEpochSecondsUTC();
+    int us = dt.getMicrosecond();
+    __int128 v = 0;
+    switch (unit) {
+        case arrow::TimeUnit::SECOND:
+            v = secs;
+            break;
+        case arrow::TimeUnit::MILLI:
+            v = secs * 1000 + us / 1000;
+            break;
+        case arrow::TimeUnit::MICRO:
+            v = secs * 1000000 + us;
+            break;
+        case arrow::TimeUnit::NANO:
+            v = (secs * 1000000 + us) * 1000;
+            break;
+    }
+    value = static_cast<int64_t>(v);
+    return value == v;
+}
+
+//! Gets the duration in the given unit
+/** The date must be relative.  Each function of the date returns the whole duration in its unit, or the limit of a
+    64-bit integer if the duration is beyond it; a value at the limit is therefore out of range, too.
+
+    @return false if the value is out of the range of a 64-bit integer
+*/
+static bool getDurationValue(const DateTimeNode& dt, arrow::TimeUnit::type unit, int64_t& value) {
+    switch (unit) {
+        case arrow::TimeUnit::SECOND:
+            value = dt.getRelativeSeconds();
+            break;
+        case arrow::TimeUnit::MILLI:
+            value = dt.getRelativeMilliseconds();
+            break;
+        case arrow::TimeUnit::MICRO:
+            value = dt.getRelativeMicroseconds();
+            break;
+        case arrow::TimeUnit::NANO:
+            if (__builtin_mul_overflow(static_cast<int64_t>(dt.getRelativeMicroseconds()), 1000, &value)) {
+                return false;
+            }
+            break;
+    }
+    return value != std::numeric_limits<int64_t>::min() && value != std::numeric_limits<int64_t>::max();
+}
+
+//! Raises the exception for a date that is out of the range of the type of its column; returns false
+static bool raiseDateRange(const arrow::DataType& type, const char* column, size_t row, ExceptionSink* xsink) {
+    xsink->raiseException("ARROW-TYPE-ERROR", "the date in row %zu of column '%s' is out of the range of the Arrow "
+        "type '%s'", row, column, type.ToString().c_str());
+    return false;
+}
+
+//! Raises the exception for a relative date (a duration) in a column of calendar dates; returns false
+static bool raiseRelativeDate(const arrow::DataType& type, const char* column, size_t row, ExceptionSink* xsink) {
+    xsink->raiseException("ARROW-TYPE-ERROR", "the date in row %zu of column '%s' is a relative date; the Arrow type "
+        "'%s' needs an absolute date", row, column, type.ToString().c_str());
+    return false;
+}
+
+//! Raises the exception for an absolute date in a column of durations; returns false
+static bool raiseAbsoluteDate(const arrow::DataType& type, const char* column, size_t row, ExceptionSink* xsink) {
+    xsink->raiseException("ARROW-TYPE-ERROR", "the date in row %zu of column '%s' is an absolute date; the Arrow type "
+        "'%s' needs a relative date", row, column, type.ToString().c_str());
+    return false;
 }
 
 //! Splits a type string into its name and its parameters
@@ -352,15 +446,115 @@ static bool checkSchemaFields(const arrow::Schema& schema, int max_depth, Except
     return true;
 }
 
+//! The default maximum size in bytes of the uncompressed data of a record batch read
+static constexpr int64_t default_max_uncompressed_size = 1024 * 1024 * 1024;
+
+//! The default maximum size in bytes of the values that one call converts from a record batch read
+static constexpr int64_t default_max_converted_size = static_cast<int64_t>(2) * 1024 * 1024 * 1024;
+
+//! Returns a limit from an ArrowReadOptions hash; no limit is returned as the greatest value
+static int64_t getReadLimit(const QoreHashNode* options, const char* key, int64_t default_value) {
+    QoreValue v = options ? options->getKeyValue(key) : QoreValue();
+    if (v.isNullOrNothing()) {
+        return default_value;
+    }
+    int64_t limit = v.getAsBigInt();
+    return limit > 0 ? limit : std::numeric_limits<int64_t>::max();
+}
+
+//! The memory pool for reading record batches: the default pool with a limit for the batch that the thread reads
+/** The buffers of a batch give their memory back to the pool that they came from, at any time and in any thread, so
+    there is one pool that is never deleted, and only the limit belongs to the batch.
+*/
+class ReadMemoryPool : public arrow::MemoryPool {
+public:
+    //! Sets the limit for the current thread until the object is deleted
+    class LimitHelper {
+    public:
+        LimitHelper(int64_t limit) {
+            remaining = limit;
+        }
+
+        ~LimitHelper() {
+            remaining = std::numeric_limits<int64_t>::max();
+        }
+
+        LimitHelper(const LimitHelper&) = delete;
+        LimitHelper& operator=(const LimitHelper&) = delete;
+    };
+
+    static ReadMemoryPool* get() {
+        static ReadMemoryPool* pool = new ReadMemoryPool;
+        return pool;
+    }
+
+    using arrow::MemoryPool::Allocate;
+    using arrow::MemoryPool::Free;
+    using arrow::MemoryPool::Reallocate;
+
+    arrow::Status Allocate(int64_t size, int64_t alignment, uint8_t** out) override {
+        ARROW_RETURN_NOT_OK(take(size));
+        return pool->Allocate(size, alignment, out);
+    }
+
+    arrow::Status Reallocate(int64_t old_size, int64_t new_size, int64_t alignment, uint8_t** ptr) override {
+        if (new_size > old_size) {
+            ARROW_RETURN_NOT_OK(take(new_size - old_size));
+        }
+        return pool->Reallocate(old_size, new_size, alignment, ptr);
+    }
+
+    void Free(uint8_t* buffer, int64_t size, int64_t alignment) override {
+        pool->Free(buffer, size, alignment);
+    }
+
+    int64_t bytes_allocated() const override {
+        return pool->bytes_allocated();
+    }
+
+    int64_t total_bytes_allocated() const override {
+        return pool->total_bytes_allocated();
+    }
+
+    int64_t num_allocations() const override {
+        return pool->num_allocations();
+    }
+
+    std::string backend_name() const override {
+        return pool->backend_name();
+    }
+
+private:
+    arrow::MemoryPool* pool = arrow::default_memory_pool();
+    static thread_local int64_t remaining;
+
+    ReadMemoryPool() = default;
+
+    static arrow::Status take(int64_t size) {
+        if (size > remaining) {
+            return arrow::Status::CapacityError("the uncompressed data exceeds the maximum size");
+        }
+        if (size > 0) {
+            remaining -= size;
+        }
+        return arrow::Status::OK();
+    }
+};
+
+thread_local int64_t ReadMemoryPool::remaining = std::numeric_limits<int64_t>::max();
+
 //! Converts a value to a decimal value with the scale and the precision of the column
 template<typename T>
 static bool getDecimalValue(const QoreValue val, const char* name, const arrow::DataType& type, T& dec_val,
         ExceptionSink* xsink) {
     int32_t precision = static_cast<const arrow::DecimalType&>(type).precision();
     int32_t scale = static_cast<const arrow::DecimalType&>(type).scale();
-    QoreStringValueHelper str(val);
+    QoreStringValueHelper str(val, QCS_UTF8, xsink);
+    if (*xsink) {
+        return false;
+    }
     int32_t out_precision, out_scale;
-    auto parse_status = T::FromString(std::string(str->c_str()), &dec_val, &out_precision, &out_scale);
+    auto parse_status = T::FromString(std::string(str->c_str(), str->size()), &dec_val, &out_precision, &out_scale);
     if (!parse_status.ok()) {
         xsink->raiseException("ARROW-TYPE-ERROR",
             "failed to parse %s value '%s': %s", name, str->c_str(), parse_status.ToString().c_str());
@@ -1000,8 +1194,57 @@ static std::shared_ptr<arrow::Array> qoreBufferToArrowArray(const QoreBufferNode
 
 } // namespace
 
+int64_t QoreArrowBudget::getValueSize(const arrow::DataType& type) {
+    switch (type.id()) {
+        case arrow::Type::NA:
+        case arrow::Type::BOOL:
+        case arrow::Type::INT8:
+        case arrow::Type::INT16:
+        case arrow::Type::INT32:
+        case arrow::Type::INT64:
+        case arrow::Type::UINT8:
+        case arrow::Type::UINT16:
+        case arrow::Type::UINT32:
+        case arrow::Type::UINT64:
+        case arrow::Type::HALF_FLOAT:
+        case arrow::Type::FLOAT:
+        case arrow::Type::DOUBLE:
+        case arrow::Type::DENSE_UNION:
+        case arrow::Type::SPARSE_UNION:
+            return sizeof(QoreValue);
+        case arrow::Type::DECIMAL128:
+        case arrow::Type::DECIMAL256:
+            return sizeof(QoreValue) + number_size;
+        case arrow::Type::STRUCT:
+        case arrow::Type::MAP:
+            return sizeof(QoreValue) + hash_size;
+        case arrow::Type::DICTIONARY:
+            return getValueSize(*static_cast<const arrow::DictionaryType&>(type).value_type());
+        default:
+            return sizeof(QoreValue) + node_size;
+    }
+}
+
+//! Returns an integer; takes the size of its node from the budget first if it does not fit in a QoreValue
+static QoreValue getIntValue(int64_t value, QoreArrowBudget& budget, ExceptionSink* xsink) {
+    if (!QoreValue::fitsInline(value) && !budget.take(1, QoreArrowBudget::int_node_size, xsink)) {
+        return QoreValue();
+    }
+    return static_cast<int64>(value);
+}
+
+//! Takes the size of the value of a union, which is not known from the type of the union
+static bool takeUnionValue(const arrow::Array& child, QoreArrowBudget& budget, ExceptionSink* xsink) {
+    return budget.take(1, QoreArrowBudget::getValueSize(*child.type()) - static_cast<int64_t>(sizeof(QoreValue)),
+        xsink);
+}
+
+int64_t QoreArrowHelper::getMaxConvertedSize(const QoreHashNode* options) {
+    return getReadLimit(options, "max_converted_size", default_max_converted_size);
+}
+
 QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& array,
-        int64_t index, ExceptionSink* xsink) {
+        int64_t index, QoreArrowBudget& budget, ExceptionSink* xsink) {
     if (array->IsNull(index)) {
         return QoreValue();
     }
@@ -1017,7 +1260,7 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
         case arrow::Type::INT32:
             return (int64)std::static_pointer_cast<arrow::Int32Array>(array)->Value(index);
         case arrow::Type::INT64:
-            return std::static_pointer_cast<arrow::Int64Array>(array)->Value(index);
+            return getIntValue(std::static_pointer_cast<arrow::Int64Array>(array)->Value(index), budget, xsink);
 
         case arrow::Type::UINT8:
             return (int64)std::static_pointer_cast<arrow::UInt8Array>(array)->Value(index);
@@ -1028,9 +1271,12 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
         case arrow::Type::UINT64: {
             uint64_t v = std::static_pointer_cast<arrow::UInt64Array>(array)->Value(index);
             if (v > (uint64_t)std::numeric_limits<int64_t>::max()) {
+                if (!budget.take(1, QoreArrowBudget::number_size, xsink)) {
+                    return QoreValue();
+                }
                 return new QoreNumberNode(std::to_string(v).c_str());
             }
-            return (int64)v;
+            return getIntValue(static_cast<int64_t>(v), budget, xsink);
         }
 
         case arrow::Type::HALF_FLOAT: {
@@ -1046,17 +1292,26 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
         case arrow::Type::STRING: {
             auto str_array = std::static_pointer_cast<arrow::StringArray>(array);
             auto val = str_array->GetView(index);
+            if (!budget.take(1, val.size(), xsink)) {
+                return QoreValue();
+            }
             return new QoreStringNode(val.data(), val.size(), QCS_UTF8);
         }
         case arrow::Type::LARGE_STRING: {
             auto str_array = std::static_pointer_cast<arrow::LargeStringArray>(array);
             auto val = str_array->GetView(index);
+            if (!budget.take(1, val.size(), xsink)) {
+                return QoreValue();
+            }
             return new QoreStringNode(val.data(), val.size(), QCS_UTF8);
         }
 
         case arrow::Type::BINARY: {
             auto bin_array = std::static_pointer_cast<arrow::BinaryArray>(array);
             auto val = bin_array->GetView(index);
+            if (!budget.take(1, val.size(), xsink)) {
+                return QoreValue();
+            }
             SimpleRefHolder<BinaryNode> bin(new BinaryNode);
             bin->append(val.data(), val.size());
             return bin.release();
@@ -1064,6 +1319,9 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
         case arrow::Type::LARGE_BINARY: {
             auto bin_array = std::static_pointer_cast<arrow::LargeBinaryArray>(array);
             auto val = bin_array->GetView(index);
+            if (!budget.take(1, val.size(), xsink)) {
+                return QoreValue();
+            }
             SimpleRefHolder<BinaryNode> bin(new BinaryNode);
             bin->append(val.data(), val.size());
             return bin.release();
@@ -1071,6 +1329,9 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
         case arrow::Type::FIXED_SIZE_BINARY: {
             auto bin_array = std::static_pointer_cast<arrow::FixedSizeBinaryArray>(array);
             auto val = bin_array->GetView(index);
+            if (!budget.take(1, val.size(), xsink)) {
+                return QoreValue();
+            }
             SimpleRefHolder<BinaryNode> bin(new BinaryNode);
             bin->append(val.data(), val.size());
             return bin.release();
@@ -1187,7 +1448,7 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
                     us = (val % 1000000000) / 1000;
                     break;
             }
-            return DateTimeNode::makeRelative(0, 0, 0, 0, 0, secs, us);
+            return DateTimeNode::makeRelativeFromSeconds(secs, us, xsink);
         }
 
         case arrow::Type::DECIMAL128: {
@@ -1217,12 +1478,17 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
                 if (i && !(i % 100) && qore_check_cancel(xsink, "converting Arrow struct value")) {
                     return QoreValue();
                 }
+                const auto& field = struct_type->field(i);
+                if (!budget.take(1, static_cast<int64_t>(field->name().size()) + QoreArrowBudget::member_size
+                        + QoreArrowBudget::getValueSize(*field->type()), xsink)) {
+                    return QoreValue();
+                }
                 auto child = struct_array->field(i);
-                QoreValue child_val = scalarToQore(child, index, xsink);
+                QoreValue child_val = scalarToQore(child, index, budget, xsink);
                 if (*xsink) {
                     return QoreValue();
                 }
-                hash->setKeyValue(struct_type->field(i)->name(), child_val, xsink);
+                hash->setKeyValue(field->name(), child_val, xsink);
             }
             return hash.release();
         }
@@ -1233,12 +1499,15 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
             int64_t start = list_array->value_offset(index);
             int64_t length = list_array->value_length(index);
 
+            if (!budget.take(length, QoreArrowBudget::getValueSize(*values->type()), xsink)) {
+                return QoreValue();
+            }
             ReferenceHolder<QoreListNode> list(new QoreListNode(autoTypeInfo), xsink);
             for (int64_t i = 0; i < length; ++i) {
                 if (i && !(i % 100) && qore_check_cancel(xsink, "converting Arrow list value")) {
                     return QoreValue();
                 }
-                QoreValue elem = scalarToQore(values, start + i, xsink);
+                QoreValue elem = scalarToQore(values, start + i, budget, xsink);
                 if (*xsink) {
                     return QoreValue();
                 }
@@ -1252,12 +1521,15 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
             int64_t start = list_array->value_offset(index);
             int64_t length = list_array->value_length(index);
 
+            if (!budget.take(length, QoreArrowBudget::getValueSize(*values->type()), xsink)) {
+                return QoreValue();
+            }
             ReferenceHolder<QoreListNode> list(new QoreListNode(autoTypeInfo), xsink);
             for (int64_t i = 0; i < length; ++i) {
                 if (i && !(i % 100) && qore_check_cancel(xsink, "converting Arrow large_list value")) {
                     return QoreValue();
                 }
-                QoreValue elem = scalarToQore(values, start + i, xsink);
+                QoreValue elem = scalarToQore(values, start + i, budget, xsink);
                 if (*xsink) {
                     return QoreValue();
                 }
@@ -1271,12 +1543,15 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
             int64_t start = list_array->value_offset(index);
             int64_t length = list_array->value_length(index);
 
+            if (!budget.take(length, QoreArrowBudget::getValueSize(*values->type()), xsink)) {
+                return QoreValue();
+            }
             ReferenceHolder<QoreListNode> list(new QoreListNode(autoTypeInfo), xsink);
             for (int64_t i = 0; i < length; ++i) {
                 if (i && !(i % 100) && qore_check_cancel(xsink, "converting Arrow fixed_size_list value")) {
                     return QoreValue();
                 }
-                QoreValue elem = scalarToQore(values, start + i, xsink);
+                QoreValue elem = scalarToQore(values, start + i, budget, xsink);
                 if (*xsink) {
                     return QoreValue();
                 }
@@ -1292,18 +1567,23 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
             int64_t start = map_array->value_offset(index);
             int64_t length = map_array->value_length(index);
 
+            // the size of each key is taken when the key is converted
+            if (!budget.take(length, QoreArrowBudget::member_size + QoreArrowBudget::getValueSize(*items->type()),
+                    xsink)) {
+                return QoreValue();
+            }
             ReferenceHolder<QoreHashNode> hash(new QoreHashNode(autoTypeInfo), xsink);
             for (int64_t i = 0; i < length; ++i) {
                 if (i && !(i % 100) && qore_check_cancel(xsink, "converting Arrow map value")) {
                     return QoreValue();
                 }
                 // keys must be strings for Qore hash conversion
-                ValueHolder key_val(scalarToQore(keys, start + i, xsink), xsink);
+                ValueHolder key_val(scalarToQore(keys, start + i, budget, xsink), xsink);
                 if (*xsink) {
                     return QoreValue();
                 }
                 QoreStringValueHelper key_str(*key_val);
-                QoreValue item_val = scalarToQore(items, start + i, xsink);
+                QoreValue item_val = scalarToQore(items, start + i, budget, xsink);
                 if (*xsink) {
                     return QoreValue();
                 }
@@ -1318,7 +1598,7 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
             auto dictionary = dict_array->dictionary();
 
             // Resolve the dictionary index to the actual value
-            auto idx_val = scalarToQore(indices, index, xsink);
+            auto idx_val = scalarToQore(indices, index, budget, xsink);
             if (*xsink || idx_val.isNothing()) {
                 return QoreValue();
             }
@@ -1329,7 +1609,7 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
                     (long long)dict_index, (long long)(dictionary->length() - 1));
                 return QoreValue();
             }
-            return scalarToQore(dictionary, dict_index, xsink);
+            return scalarToQore(dictionary, dict_index, budget, xsink);
         }
 
         case arrow::Type::DENSE_UNION: {
@@ -1337,13 +1617,19 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
             int child_id = union_array->child_id(index);
             auto child = union_array->field(child_id);
             int64_t offset = union_array->value_offset(index);
-            return scalarToQore(child, offset, xsink);
+            if (!takeUnionValue(*child, budget, xsink)) {
+                return QoreValue();
+            }
+            return scalarToQore(child, offset, budget, xsink);
         }
         case arrow::Type::SPARSE_UNION: {
             auto union_array = std::static_pointer_cast<arrow::SparseUnionArray>(array);
             int child_id = union_array->child_id(index);
             auto child = union_array->field(child_id);
-            return scalarToQore(child, index, xsink);
+            if (!takeUnionValue(*child, budget, xsink)) {
+                return QoreValue();
+            }
+            return scalarToQore(child, index, budget, xsink);
         }
 
         default:
@@ -1353,15 +1639,19 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
     }
 }
 
-QoreListNode* QoreArrowHelper::arrayToList(const std::shared_ptr<arrow::Array>& array,
+QoreListNode* QoreArrowHelper::arrayToList(const std::shared_ptr<arrow::Array>& array, QoreArrowBudget& budget,
         ExceptionSink* xsink) {
+    if (!budget.take(1, QoreArrowBudget::node_size, xsink)
+            || !budget.take(array->length(), QoreArrowBudget::getValueSize(*array->type()), xsink)) {
+        return nullptr;
+    }
     ReferenceHolder<QoreListNode> list(new QoreListNode(autoTypeInfo), xsink);
 
     for (int64_t i = 0; i < array->length(); ++i) {
         if (!(i & 0xff) && i > 0 && qore_check_cancel(xsink)) {
             return nullptr;
         }
-        QoreValue val = scalarToQore(array, i, xsink);
+        QoreValue val = scalarToQore(array, i, budget, xsink);
         if (*xsink) {
             return nullptr;
         }
@@ -1541,17 +1831,15 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 return false;
             }
             if (dt) {
-                // Extract date components in the date's own timezone to avoid
-                // timezone offset causing an off-by-one day error
-                qore_tm info;
-                dt->getInfo(info);
-                struct tm tm_info = {};
-                tm_info.tm_year = info.year - 1900;
-                tm_info.tm_mon = info.month - 1;
-                tm_info.tm_mday = info.day;
-                time_t epoch = timegm(&tm_info);
-                int32_t days = (int32_t)(epoch / 86400);
-                status = static_cast<arrow::Date32Builder*>(builder)->Append(days);
+                if (dt->isRelative()) {
+                    return raiseRelativeDate(*type, column, row, xsink);
+                }
+                int64_t epoch_days = getEpochDays(*dt);
+                if (epoch_days < std::numeric_limits<int32_t>::min()
+                        || epoch_days > std::numeric_limits<int32_t>::max()) {
+                    return raiseDateRange(*type, column, row, xsink);
+                }
+                status = static_cast<arrow::Date32Builder*>(builder)->Append(static_cast<int32_t>(epoch_days));
             } else {
                 return appendNull(builder, *type, column, row, null_bytes, xsink);
             }
@@ -1563,15 +1851,14 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 return false;
             }
             if (dt) {
-                // Extract date components in the date's own timezone
-                qore_tm info;
-                dt->getInfo(info);
-                struct tm tm_info = {};
-                tm_info.tm_year = info.year - 1900;
-                tm_info.tm_mon = info.month - 1;
-                tm_info.tm_mday = info.day;
-                time_t epoch = timegm(&tm_info);
-                int64_t ms = static_cast<int64_t>(epoch) * 1000;
+                if (dt->isRelative()) {
+                    return raiseRelativeDate(*type, column, row, xsink);
+                }
+                int64_t epoch_days = getEpochDays(*dt);
+                int64_t ms;
+                if (__builtin_mul_overflow(epoch_days, static_cast<int64_t>(86400000), &ms)) {
+                    return raiseDateRange(*type, column, row, xsink);
+                }
                 status = static_cast<arrow::Date64Builder*>(builder)->Append(ms);
             } else {
                 return appendNull(builder, *type, column, row, null_bytes, xsink);
@@ -1586,22 +1873,12 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             }
             if (dt) {
                 auto ts_type = std::static_pointer_cast<arrow::TimestampType>(type);
-                int64_t epoch = dt->getEpochSecondsUTC();
-                int64_t us = dt->getMicrosecond();
-                int64_t ts_val = 0;
-                switch (ts_type->unit()) {
-                    case arrow::TimeUnit::SECOND:
-                        ts_val = epoch;
-                        break;
-                    case arrow::TimeUnit::MILLI:
-                        ts_val = epoch * 1000 + us / 1000;
-                        break;
-                    case arrow::TimeUnit::MICRO:
-                        ts_val = epoch * 1000000 + us;
-                        break;
-                    case arrow::TimeUnit::NANO:
-                        ts_val = epoch * 1000000000 + us * 1000;
-                        break;
+                int64_t ts_val;
+                if (dt->isRelative()) {
+                    return raiseRelativeDate(*type, column, row, xsink);
+                }
+                if (!getEpochValue(*dt, ts_type->unit(), ts_val)) {
+                    return raiseDateRange(*type, column, row, xsink);
                 }
                 status = static_cast<arrow::TimestampBuilder*>(builder)->Append(ts_val);
             } else {
@@ -1669,22 +1946,12 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
             }
             if (dt) {
                 auto dur_type = std::static_pointer_cast<arrow::DurationType>(type);
-                int64_t secs = dt->getRelativeSeconds();
-                int64_t us = dt->getRelativeMicroseconds();
-                int64_t dv = 0;
-                switch (dur_type->unit()) {
-                    case arrow::TimeUnit::SECOND:
-                        dv = secs;
-                        break;
-                    case arrow::TimeUnit::MILLI:
-                        dv = secs * 1000 + us / 1000;
-                        break;
-                    case arrow::TimeUnit::MICRO:
-                        dv = secs * 1000000 + us;
-                        break;
-                    case arrow::TimeUnit::NANO:
-                        dv = secs * 1000000000 + us * 1000;
-                        break;
+                int64_t dv;
+                if (!dt->isRelative()) {
+                    return raiseAbsoluteDate(*type, column, row, xsink);
+                }
+                if (!getDurationValue(*dt, dur_type->unit(), dv)) {
+                    return raiseDateRange(*type, column, row, xsink);
                 }
                 status = static_cast<arrow::DurationBuilder*>(builder)->Append(dv);
             } else {
@@ -2023,8 +2290,62 @@ std::shared_ptr<arrow::RecordBatch> QoreArrowHelper::columnarResultToRecordBatch
     return arrow::RecordBatch::Make(arrow::schema(fields), static_cast<int64_t>(result->numRows()), arrays);
 }
 
+#ifdef QORE_GRPC_HAVE_ARROW_C_DATA_INTEROP
+//! Takes the size of the values that Qore makes when it imports a string, list or struct array
+/** The types are those of arrowTypeSupportsQoreCDataImport(); the size is estimated from the lengths of the arrays
+    before the import, as for a conversion to a list.
+*/
+static bool takeImportedValues(const arrow::Array& array, QoreArrowBudget& budget, ExceptionSink* xsink) {
+    if (!budget.take(1, QoreArrowBudget::node_size, xsink)
+            || !budget.take(array.length(), QoreArrowBudget::getValueSize(*array.type()), xsink)) {
+        return false;
+    }
+    switch (array.type_id()) {
+        case arrow::Type::INT64: {
+            // the values that do not fit in a QoreValue
+            const auto& int_array = static_cast<const arrow::Int64Array&>(array);
+            int64_t count = 0;
+            for (int64_t i = 0; i < array.length(); ++i) {
+                if (!(i & 0xff) && i > 0 && qore_check_cancel(xsink, "checking the size of Arrow integers")) {
+                    return false;
+                }
+                if (!int_array.IsNull(i) && !QoreValue::fitsInline(int_array.Value(i))) {
+                    ++count;
+                }
+            }
+            return budget.take(count, QoreArrowBudget::int_node_size, xsink);
+        }
+        case arrow::Type::STRING:
+            return budget.take(1, static_cast<const arrow::StringArray&>(array).total_values_length(), xsink);
+        case arrow::Type::LARGE_STRING:
+            return budget.take(1, static_cast<const arrow::LargeStringArray&>(array).total_values_length(), xsink);
+        case arrow::Type::LIST:
+            return takeImportedValues(*static_cast<const arrow::ListArray&>(array).values(), budget, xsink);
+        case arrow::Type::LARGE_LIST:
+            return takeImportedValues(*static_cast<const arrow::LargeListArray&>(array).values(), budget, xsink);
+        case arrow::Type::STRUCT: {
+            const auto& struct_array = static_cast<const arrow::StructArray&>(array);
+            const int64_t member_count = array.length() ? array.length() : 1;
+            for (int i = 0; i < struct_array.num_fields(); ++i) {
+                if (i && !(i % 100) && qore_check_cancel(xsink, "checking the size of Arrow struct values")) {
+                    return false;
+                }
+                int64_t name_size = array.type()->field(i)->name().size();
+                if (!budget.take(member_count, QoreArrowBudget::member_size + name_size, xsink)
+                        || !takeImportedValues(*struct_array.field(i), budget, xsink)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        default:
+            return true;
+    }
+}
+#endif
+
 QoreColumnarResult* QoreArrowHelper::recordBatchToColumnarResult(
-        const std::shared_ptr<arrow::RecordBatch>& batch, ExceptionSink* xsink) {
+        const std::shared_ptr<arrow::RecordBatch>& batch, QoreArrowBudget& budget, ExceptionSink* xsink) {
     if (!batch) {
         xsink->raiseException("ARROW-COLUMNAR-ERROR", "missing Arrow RecordBatch value");
         return nullptr;
@@ -2036,6 +2357,27 @@ QoreColumnarResult* QoreArrowHelper::recordBatchToColumnarResult(
         return nullptr;
     }
     if (cdata_supported) {
+        for (int i = 0; i < batch->num_columns(); ++i) {
+            if (i && !(i % 100) && qore_check_cancel(xsink, "checking the size of Arrow columns")) {
+                return nullptr;
+            }
+            auto column = batch->column(i);
+            switch (column->type_id()) {
+                case arrow::Type::STRING:
+                case arrow::Type::LARGE_STRING:
+                case arrow::Type::LIST:
+                case arrow::Type::LARGE_LIST:
+                case arrow::Type::STRUCT:
+                    if (!takeImportedValues(*column, budget, xsink)) {
+                        return nullptr;
+                    }
+                    break;
+                default:
+                    // used without copying
+                    break;
+            }
+        }
+
         ArrowSchema schema = {};
         ArrowArray array = {};
         arrow::Status status = arrow::ExportRecordBatch(*batch, &array, &schema);
@@ -2082,7 +2424,7 @@ QoreColumnarResult* QoreArrowHelper::recordBatchToColumnarResult(
             continue;
         }
 
-        ReferenceHolder<QoreListNode> list(arrayToList(array, xsink), xsink);
+        ReferenceHolder<QoreListNode> list(arrayToList(array, budget, xsink), xsink);
         if (*xsink) {
             return nullptr;
         }
@@ -2097,7 +2439,7 @@ QoreColumnarResult* QoreArrowHelper::recordBatchToColumnarResult(
 
 QoreHashNode* QoreArrowHelper::fieldToHash(const std::shared_ptr<arrow::Field>& field,
         ExceptionSink* xsink) {
-    ReferenceHolder<QoreHashNode> hash(new QoreHashNode(autoTypeInfo), xsink);
+    ReferenceHolder<QoreHashNode> hash(new QoreHashNode(hashdeclArrowFieldInfo, xsink), xsink);
 
     hash->setKeyValue("name", new QoreStringNode(field->name()), xsink);
     if (*xsink) {
@@ -2123,7 +2465,7 @@ QoreHashNode* QoreArrowHelper::fieldToHash(const std::shared_ptr<arrow::Field>& 
     // children (for nested types)
     auto type = field->type();
     if (type->num_fields() > 0) {
-        ReferenceHolder<QoreListNode> children(new QoreListNode(autoTypeInfo), xsink);
+        ReferenceHolder<QoreListNode> children(new QoreListNode(hashdeclArrowFieldInfo->getTypeInfo()), xsink);
         for (int i = 0; i < type->num_fields(); ++i) {
             if (i && !(i % 100) && qore_check_cancel(xsink, "building Arrow field children")) {
                 return nullptr;
@@ -2153,7 +2495,7 @@ QoreHashNode* QoreArrowHelper::metadataToHash(
         return nullptr;
     }
 
-    ReferenceHolder<QoreHashNode> hash(new QoreHashNode(autoTypeInfo), xsink);
+    ReferenceHolder<QoreHashNode> hash(new QoreHashNode(stringTypeInfo), xsink);
     for (int64_t i = 0; i < metadata->size(); ++i) {
         if (i && !(i % 100) && qore_check_cancel(xsink, "converting Arrow metadata to Qore")) {
             return nullptr;
@@ -2188,10 +2530,10 @@ std::shared_ptr<arrow::KeyValueMetadata> QoreArrowHelper::hashToMetadata(
 
 QoreHashNode* QoreArrowHelper::schemaToHash(const std::shared_ptr<arrow::Schema>& schema,
         ExceptionSink* xsink) {
-    ReferenceHolder<QoreHashNode> hash(new QoreHashNode(autoTypeInfo), xsink);
+    ReferenceHolder<QoreHashNode> hash(new QoreHashNode(hashdeclArrowSchemaInfo, xsink), xsink);
 
     // fields
-    ReferenceHolder<QoreListNode> fields(new QoreListNode(autoTypeInfo), xsink);
+    ReferenceHolder<QoreListNode> fields(new QoreListNode(hashdeclArrowFieldInfo->getTypeInfo()), xsink);
     for (int i = 0; i < schema->num_fields(); ++i) {
         if (i && !(i % 100) && qore_check_cancel(xsink, "converting Arrow schema to hash")) {
             return nullptr;
@@ -2730,7 +3072,9 @@ QoreHashNode* QoreArrowHelper::recordBatchToIpc(
     SimpleRefHolder<BinaryNode> body_bin(new BinaryNode);
     if (body_size > 0) {
         // Allocate capacity but reset logical size to 0 so append() works correctly
-        body_bin->preallocate(body_size);
+        if (body_bin->preallocate(body_size, xsink)) {
+            return nullptr;
+        }
         body_bin->setSize(0);
         for (size_t i = 0; i < payload.body_buffers.size(); ++i) {
             if (i && !(i % 100) && qore_check_cancel(xsink, "building Arrow IPC body")) {
@@ -2749,7 +3093,7 @@ QoreHashNode* QoreArrowHelper::recordBatchToIpc(
         }
     }
 
-    ReferenceHolder<QoreHashNode> result(new QoreHashNode(autoTypeInfo), xsink);
+    ReferenceHolder<QoreHashNode> result(new QoreHashNode(hashdeclArrowIpcData, xsink), xsink);
     result->setKeyValue("data_header", header_bin.release(), xsink);
     if (*xsink) {
         return nullptr;
@@ -2764,7 +3108,7 @@ QoreHashNode* QoreArrowHelper::recordBatchToIpc(
 
 std::shared_ptr<arrow::RecordBatch> QoreArrowHelper::ipcToRecordBatch(
         const std::shared_ptr<arrow::Schema>& schema,
-        const BinaryNode* data_header, const BinaryNode* data_body,
+        const BinaryNode* data_header, const BinaryNode* data_body, const QoreHashNode* options,
         ExceptionSink* xsink) {
     if (!data_header || data_header->size() == 0) {
         xsink->raiseException("ARROW-IPC-ERROR", "empty or missing data_header");
@@ -2797,8 +3141,12 @@ std::shared_ptr<arrow::RecordBatch> QoreArrowHelper::ipcToRecordBatch(
 
     // Read the RecordBatch from the message
     arrow::ipc::DictionaryMemo dict_memo;
-    auto batch_result = arrow::ipc::ReadRecordBatch(
-        *message, schema, &dict_memo, arrow::ipc::IpcReadOptions::Defaults());
+    auto read_options = arrow::ipc::IpcReadOptions::Defaults();
+    read_options.memory_pool = ReadMemoryPool::get();
+    // the limit of the pool is for this thread
+    read_options.use_threads = false;
+    ReadMemoryPool::LimitHelper limit(getReadLimit(options, "max_uncompressed_size", default_max_uncompressed_size));
+    auto batch_result = arrow::ipc::ReadRecordBatch(*message, schema, &dict_memo, read_options);
     if (!batch_result.ok()) {
         xsink->raiseException("ARROW-IPC-ERROR",
             "failed to read record batch from IPC: %s", batch_result.status().ToString().c_str());

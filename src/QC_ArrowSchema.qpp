@@ -83,6 +83,23 @@ hashdecl Qore::Grpc::ArrowIpcData {
     binary data_body;
 }
 
+//! Limits for reading a record batch from binary data
+/** The default limits apply when no options are given; see @ref grpcarrowlimits
+
+    @since %grpc 1.1.1
+*/
+hashdecl Qore::Grpc::ArrowReadOptions {
+    //! The maximum size in bytes of the uncompressed data of a batch; missing means 1 GiB; <= 0 means no limit
+    /** Only data that is compressed in the message is counted; other data is used in place. */
+    *int max_uncompressed_size;
+
+    //! The maximum size in bytes of converted values; missing means 2 GiB; <= 0 means no limit
+    /** The estimated size of the %Qore values that one call of a method makes from the values of a batch; data that is
+        used without copying is not counted.
+    */
+    *int max_converted_size;
+}
+
 //! The ArrowSchema class wraps an Apache Arrow schema for use with Arrow Flight
 /**
     An ArrowSchema defines the column names, data types, and nullability of an Arrow

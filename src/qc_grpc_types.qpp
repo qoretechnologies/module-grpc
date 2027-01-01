@@ -221,6 +221,14 @@ hashdecl Qore::Grpc::GrpcChannelOptions {
     */
     *int max_response_body_size;
 
+    //! The limits for Arrow record batches received; missing means the default limits
+    /** Used by @ref Grpc::ArrowFlightClient "ArrowFlightClient" for the streams that it returns; see
+        @ref grpcarrowlimits
+
+        @since %grpc 1.1.1
+    */
+    *hash<Qore::Grpc::ArrowReadOptions> arrow_read_options;
+
     //! SSL/TLS options
     *hash<Qore::Grpc::GrpcSslOptions> ssl;
 

@@ -11,6 +11,30 @@
           "source": "Arrow Flight Connection",
           "message": "Arrow Flight-Verbindung"
         },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X2NvbnZlcnRlZF9zaXpl.desc": {
+          "source": "The maximum estimated size in bytes of the values that are made from one Arrow record batch received from the server; `0` means no limit; the default is `2147483648` (2 GiB).\n\nA record batch whose values need more raises an `ARROW-IPC-ERROR` exception.",
+          "message": "Die maximale geschätzte Größe in Bytes der Werte, die aus einem vom Server empfangenen Arrow-Datensatzstapel erzeugt werden; `0` bedeutet keine Begrenzung; der Standard ist `2147483648` (2 GiB).\n\nEin Datensatzstapel, dessen Werte mehr benötigen, löst eine `ARROW-IPC-ERROR`-Ausnahme aus."
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X2NvbnZlcnRlZF9zaXpl.display_name": {
+          "source": "Max Arrow converted size",
+          "message": "Maximale Größe umgewandelter Arrow-Daten"
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X2NvbnZlcnRlZF9zaXpl.short_desc": {
+          "source": "The maximum size of the values converted from a record batch received",
+          "message": "Die maximale Größe der Werte, die aus einem empfangenen Datensatzstapel umgewandelt werden"
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X3VuY29tcHJlc3NlZF9zaXpl.desc": {
+          "source": "The maximum size in bytes of the uncompressed data of one compressed Arrow record batch received from the server; `0` means no limit; the default is `1073741824` (1 GiB).\n\nA larger record batch raises an `ARROW-IPC-ERROR` exception.",
+          "message": "Die maximale Größe in Bytes der unkomprimierten Daten eines komprimierten Arrow-Datensatzstapels, der vom Server empfangen wird; `0` bedeutet keine Begrenzung; der Standard ist `1073741824` (1 GiB).\n\nEin größerer Datensatzstapel löst eine `ARROW-IPC-ERROR`-Ausnahme aus."
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X3VuY29tcHJlc3NlZF9zaXpl.display_name": {
+          "source": "Max Arrow uncompressed size",
+          "message": "Maximale unkomprimierte Arrow-Größe"
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X3VuY29tcHJlc3NlZF9zaXpl.short_desc": {
+          "source": "The maximum size of the uncompressed data of a record batch received",
+          "message": "Die maximale Größe der unkomprimierten Daten eines empfangenen Datensatzstapels"
+        },
         "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.bWF4X21lc3NhZ2Vfc2l6ZQ.desc": {
           "source": "The maximum size in bytes of one response message received from the server; `0` (the default) means no limit.\n\nA larger message ends the call with the `RESOURCE_EXHAUSTED` status, so a huge message cannot exhaust memory; this limit also applies to streaming calls.",
           "message": "Die maximale Größe in Bytes einer Antwortnachricht, die vom Server empfangen wird; `0` (der Standard) bedeutet keine Begrenzung.\n\nEine größere Nachricht beendet den Aufruf mit dem `RESOURCE_EXHAUSTED`-Status, sodass Speicher nicht erschöpft werden kann; diese Begrenzung gilt auch für Streaming-Aufrufe."

@@ -1,3 +1,11 @@
+qore-grpc-module (1.1.1-0qore1~ubuntu26.04) resolute; urgency=medium
+
+  * Limit the size of Arrow record batches that are read, and check the range
+    of dates and durations.
+  * Update GrpcUtil to 1.6 and ArrowFlightDataProvider to 1.3.
+
+ -- David Nichols <david@qore.org>  Fri, 01 Jan 2027 09:00:00 +0000
+
 qore-grpc-module (1.1.0-0qore1~ubuntu26.04) resolute; urgency=medium
 
   * Validate Arrow schemas, column values, column type parameters, and binary

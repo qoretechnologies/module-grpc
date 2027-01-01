@@ -40,18 +40,67 @@
 #include <qore/QoreColumnarResult.h>
 #endif
 
+#include <limits>
 #include <memory>
 #include <string>
+
+//! The limit for the estimated size of the Qore values made from Arrow data
+/** Each allocation is taken from the budget before it is made; plain values are taken with the list that holds them
+*/
+class QoreArrowBudget {
+public:
+    //! No limit
+    static constexpr int64_t unlimited = std::numeric_limits<int64_t>::max();
+
+    //! The estimated size of a string, binary, date or list, without its contents
+    static constexpr int64_t node_size = 64;
+    //! The estimated size of an integer that does not fit in a QoreValue
+    static constexpr int64_t int_node_size = 32;
+    //! The estimated size of a number
+    static constexpr int64_t number_size = 128;
+    //! The estimated size of a hash without its members; an empty hash needs less
+    static constexpr int64_t hash_size = 232;
+    //! The estimated size of a hash member without its key and value
+    static constexpr int64_t member_size = 80;
+
+    DLLLOCAL explicit QoreArrowBudget(int64_t max) : max(max), left(max) {
+    }
+
+    //! Takes the size of a number of elements; returns false with an exception if it is more than what is left
+    DLLLOCAL bool take(int64_t count, int64_t size, ExceptionSink* xsink) {
+        // no sizes are added before the comparison, so that nothing can overflow
+        if (count > 0 && size > 0) {
+            if (count > left / size) {
+                xsink->raiseException("ARROW-IPC-ERROR", "the converted values of the record batch need more than the "
+                    "maximum of " QLLD " bytes", static_cast<int64>(max));
+                return false;
+            }
+            left -= count * size;
+        }
+        return true;
+    }
+
+    //! Returns the estimated size of a value of the type in a list, without the contents of strings, lists and hashes
+    /** The size of an integer that does not fit in a QoreValue, and of the value of a union, depends on the value; it
+        is taken when the value is converted.
+    */
+    DLLLOCAL static int64_t getValueSize(const arrow::DataType& type);
+
+private:
+    int64_t max;
+    int64_t left;
+};
 
 //! Helper class for converting between Arrow data and Qore data structures
 class QoreArrowHelper {
 public:
     //! Convert an Arrow Array column to a Qore list
     /** @param array the Arrow array
+        @param budget the limit for the size of the values
         @param xsink exception sink
         @return a new QoreListNode with the array values, or nullptr on error
     */
-    DLLLOCAL static QoreListNode* arrayToList(const std::shared_ptr<arrow::Array>& array,
+    DLLLOCAL static QoreListNode* arrayToList(const std::shared_ptr<arrow::Array>& array, QoreArrowBudget& budget,
         ExceptionSink* xsink);
 
     //! Build an Arrow Array from a Qore list
@@ -133,13 +182,17 @@ public:
     /** @param schema the Arrow schema
         @param data_header the IPC message header (flatbuffer)
         @param data_body the IPC message body (raw buffers)
+        @param options an optional ArrowReadOptions hash
         @param xsink exception sink
         @return a new RecordBatch, or nullptr on error
     */
     DLLLOCAL static std::shared_ptr<arrow::RecordBatch> ipcToRecordBatch(
         const std::shared_ptr<arrow::Schema>& schema,
-        const BinaryNode* data_header, const BinaryNode* data_body,
+        const BinaryNode* data_header, const BinaryNode* data_body, const QoreHashNode* options,
         ExceptionSink* xsink);
+
+    //! Returns the limit for converted values from an optional ArrowReadOptions hash
+    DLLLOCAL static int64_t getMaxConvertedSize(const QoreHashNode* options);
 
 #ifdef QORE_GRPC_HAVE_COLUMNAR_RESULT_V2
     //! Converts a Qore ColumnarResult to an Arrow RecordBatch
@@ -156,7 +209,7 @@ public:
         @return a new QoreColumnarResult, or nullptr on error
     */
     DLLLOCAL static QoreColumnarResult* recordBatchToColumnarResult(
-        const std::shared_ptr<arrow::RecordBatch>& batch, ExceptionSink* xsink);
+        const std::shared_ptr<arrow::RecordBatch>& batch, QoreArrowBudget& budget, ExceptionSink* xsink);
 #endif
 
     //! Serialize a Schema to IPC bytes (encapsulated stream format)
@@ -198,7 +251,7 @@ public:
 private:
     //! Convert a single Arrow scalar value to a Qore value
     DLLLOCAL static QoreValue scalarToQore(const std::shared_ptr<arrow::Array>& array,
-        int64_t index, ExceptionSink* xsink);
+        int64_t index, QoreArrowBudget& budget, ExceptionSink* xsink);
 
     //! The maximum depth of nested fields in a schema made from field definitions
     static constexpr int max_field_depth = 128;

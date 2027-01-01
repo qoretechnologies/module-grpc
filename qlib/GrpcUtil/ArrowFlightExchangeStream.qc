@@ -64,6 +64,9 @@ public class ArrowFlightExchangeStream {
 
         #! Last app_metadata received
         *binary m_app_metadata;
+
+        #! Limits for the record batches read
+        *hash<ArrowReadOptions> m_read_options;
     }
 
     #! Create a new Arrow Flight exchange stream
@@ -71,10 +74,12 @@ public class ArrowFlightExchangeStream {
         @param write_schema optional Arrow schema for outgoing data; if provided,
         an initial FlightData message with the schema is sent
         @param descriptor optional FlightDescriptor to include in the first message
+        @param read_options limits for the record batches read; see @ref grpcarrowlimits
     */
     constructor(GrpcClientStream stream, *ArrowSchema write_schema,
-            *hash<auto> descriptor) {
+            *hash<auto> descriptor, *hash<ArrowReadOptions> read_options) {
         m_stream = stream;
+        m_read_options = read_options;
         m_write_schema = write_schema;
 
         # Send initial FlightData with schema if provided
@@ -146,7 +151,7 @@ public class ArrowFlightExchangeStream {
             if (!m_read_schema) {
                 throw "ARROW-FLIGHT-ERROR", "no schema available from exchange stream";
             }
-            return ArrowFlightHelper::flightDataToBatch(m_read_schema, flight_data);
+            return ArrowFlightHelper::flightDataToBatch(m_read_schema, flight_data, m_read_options);
         }
     }
 

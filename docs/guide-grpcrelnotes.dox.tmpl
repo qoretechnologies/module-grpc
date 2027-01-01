@@ -4,6 +4,33 @@
 
     @tableofcontents
 
+    @section grpc_v1_1_1 grpc Module Version 1.1.1
+    - the version that the module reports is the version of its build
+    - <b>Upgrade note:</b> date and timestamp columns of Arrow record batches take absolute dates only, and duration
+      columns take relative dates only: code that writes the other kind gets an \c ARROW-TYPE-ERROR exception (see
+      @ref grpcarrowvalues)
+    - @ref Qore::Grpc::ArrowRecordBatch::toIpc() "ArrowRecordBatch::toIpc()",
+      @ref Qore::Grpc::ArrowRecordBatch::toRows() "ArrowRecordBatch::toRows()",
+      @ref Qore::Grpc::ArrowIpc::writeRecordBatch() "ArrowIpc::writeRecordBatch()" and
+      @ref Qore::Grpc::ArrowSchema::info() "ArrowSchema::info()" return hashes and lists of their declared types
+      (\c hash<ArrowIpcData>, \c hash<ArrowSchemaInfo>, \c list<hash<auto>>), refusing keys or values that the
+      declared type does not allow (copy the values to another hash or list to add others)
+    - limits for an Arrow record batch that is read: 1 GiB by default for its uncompressed data
+      (\c max_uncompressed_size) and 2 GiB by default for the estimated size of the values that one call converts from
+      it (\c max_converted_size); @ref Qore::Grpc::ArrowReadOptions "ArrowReadOptions", the channel option
+      \c arrow_read_options, and the options \c arrow_max_uncompressed_size and \c arrow_max_converted_size of a
+      \c flight:// connection or of the \c ArrowFlightDataProvider change them (0 means no limit); limits set by a
+      subclass of \c ArrowFlightConnection in \c getChannelOptions() apply to the connection's data provider as well;
+      see @ref grpcarrowlimits
+    - durations keep their value in Arrow columns of every unit; durations stored in \c "duration[ms]",
+      \c "duration[us]" or \c "duration[ns]" by an earlier version are twice as long and have to be written again;
+      reading a duration with more than 2147483647 hours raises \c INVALID-DATE
+    - \c date32 and \c date64 columns store dates before 1900 on macOS
+    - dates and durations that the type of their column cannot hold raise \c ARROW-TYPE-ERROR (see
+      @ref grpcarrowvalues)
+    - a string for a decimal column can have any encoding (converted to UTF-8 first, and the whole string must be a
+      number, also after a zero byte)
+
     @section grpc_v1_1_0 grpc Module Version 1.1.0
     - @ref Qore::Grpc::ArrowSchema "ArrowSchema" and @ref Qore::Grpc::ArrowRecordBatch "ArrowRecordBatch" check the
       types of field definitions, columns and values and the parameters of column types; strings and other values that

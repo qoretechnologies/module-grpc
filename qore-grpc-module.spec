@@ -12,7 +12,7 @@
 # Retain LLVM debug information; dwz cannot process all AOT DWARF forms.
 %global _find_debuginfo_dwz_opts %{nil}
 Name: qore-grpc-module
-Version: 1.1.0
+Version: 1.1.1
 Release: 1%{?dist}
 Summary: Qore bindings for gRPC, Arrow Flight and Salesforce Pub/Sub
 License: MIT AND Apache-2.0 AND CC0-1.0
@@ -126,6 +126,7 @@ mkdir -p build/package-tests
 cp -a test build/package-tests/
 export QORE_GRPC_TEST_MODULE_DIR="$PWD/build"
 export QORE_GRPC_TEST_QMOD_DIR="$PWD/build/qlib-qmod"
+export QORE_GRPC_TEST_VERSION="%{version}"
 (
   cd build/package-tests
   python3 -m grpc_tools.protoc -Itest --python_out=test/interop \
@@ -159,6 +160,9 @@ qore-data-provider-i18n --no-color --check-source-tree --require-standard-locale
 %doc %{_docdir}/%{name}-doc/
 %endif
 %changelog
+* Fri Jan 01 2027 David Nichols <david@qore.org> - 1.1.1-1
+- Update to 1.1.1: Arrow record batch size limits, declared result types, date/duration validation, and GrpcUtil 1.6 / ArrowFlightDataProvider 1.3.
+
 * Thu Dec 31 2026 David Nichols <david@qore.org> - 1.1.0-1
 - Validate Arrow schemas, column values, column type parameters, and binary IPC data read.
 - Convert non-UTF-8 strings to UTF-8 for Arrow columns.

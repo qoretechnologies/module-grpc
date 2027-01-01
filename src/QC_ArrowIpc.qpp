@@ -102,9 +102,11 @@ static ArrowSchema ArrowIpc::readSchema(binary ipc_data) [flags=NAMED_ARGS] {
 /** @param schema the Arrow schema needed to interpret the columnar data
     @param data_header the IPC message header (flatbuffer metadata describing column layout)
     @param data_body the IPC message body (raw column buffer data)
+    @param options limits for the data; see @ref grpcarrowlimits
     @return an ArrowRecordBatch object
 
-    @throw ARROW-IPC-ERROR if the IPC data cannot be deserialized, does not match the schema or has invalid values
+    @throw ARROW-IPC-ERROR if the IPC data cannot be deserialized, does not match the schema, has invalid values or
+        exceeds a limit
 
     Equivalent to calling \c new \c ArrowRecordBatch(schema, data_header, data_body).
 
@@ -117,14 +119,15 @@ hash<auto> cols = batch.toColumns();
     @since %grpc 1.0
 */
 static ArrowRecordBatch ArrowIpc::readRecordBatch(ArrowSchema[QoreArrowSchemaHolder] schema, binary data_header,
-        binary data_body) [flags=NAMED_ARGS] {
+        binary data_body, *hash<ArrowReadOptions> options) [flags=NAMED_ARGS] {
     auto batch = QoreArrowHelper::ipcToRecordBatch(
-        schema->schema, data_header, data_body, xsink);
+        schema->schema, data_header, data_body, options, xsink);
     if (!batch) {
         return QoreValue();
     }
     QoreObject* obj = new QoreObject(QC_ARROWRECORDBATCH, getProgram());
-    obj->setPrivate(CID_ARROWRECORDBATCH, new QoreArrowRecordBatchHolder(batch));
+    obj->setPrivate(CID_ARROWRECORDBATCH, new QoreArrowRecordBatchHolder(batch,
+        QoreArrowHelper::getMaxConvertedSize(options)));
     return obj;
 }
 

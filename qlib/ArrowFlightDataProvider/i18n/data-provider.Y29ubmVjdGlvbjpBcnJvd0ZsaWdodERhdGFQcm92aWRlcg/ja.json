@@ -11,6 +11,30 @@
           "source": "Arrow Flight Connection",
           "message": "Arrow Flight接続"
         },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X2NvbnZlcnRlZF9zaXpl.desc": {
+          "source": "The maximum estimated size in bytes of the values that are made from one Arrow record batch received from the server; `0` means no limit; the default is `2147483648` (2 GiB).\n\nA record batch whose values need more raises an `ARROW-IPC-ERROR` exception.",
+          "message": "サーバーから受信する1つのArrowレコードバッチから作成される値の最大推定サイズ（バイト単位）；`0` は制限なしを意味する。デフォルトは `2147483648`（2 GiB）。\n\n値がこれより多くを必要とするレコードバッチは `ARROW-IPC-ERROR` 例外を発生させる。"
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X2NvbnZlcnRlZF9zaXpl.display_name": {
+          "source": "Max Arrow converted size",
+          "message": "Arrowの最大変換サイズ"
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X2NvbnZlcnRlZF9zaXpl.short_desc": {
+          "source": "The maximum size of the values converted from a record batch received",
+          "message": "受信するレコードバッチから変換される値の最大サイズ"
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X3VuY29tcHJlc3NlZF9zaXpl.desc": {
+          "source": "The maximum size in bytes of the uncompressed data of one compressed Arrow record batch received from the server; `0` means no limit; the default is `1073741824` (1 GiB).\n\nA larger record batch raises an `ARROW-IPC-ERROR` exception.",
+          "message": "サーバーから受信する1つの圧縮されたArrowレコードバッチの非圧縮データの最大サイズ（バイト単位）；`0` は制限なしを意味する。デフォルトは `1073741824`（1 GiB）。\n\nこれより大きいレコードバッチは `ARROW-IPC-ERROR` 例外を発生させる。"
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X3VuY29tcHJlc3NlZF9zaXpl.display_name": {
+          "source": "Max Arrow uncompressed size",
+          "message": "Arrowの最大非圧縮サイズ"
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X3VuY29tcHJlc3NlZF9zaXpl.short_desc": {
+          "source": "The maximum size of the uncompressed data of a record batch received",
+          "message": "受信するレコードバッチの非圧縮データの最大サイズ"
+        },
         "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.bWF4X21lc3NhZ2Vfc2l6ZQ.desc": {
           "source": "The maximum size in bytes of one response message received from the server; `0` (the default) means no limit.\n\nA larger message ends the call with the `RESOURCE_EXHAUSTED` status, so a huge message cannot exhaust memory; this limit also applies to streaming calls.",
           "message": "サーバーから受信する1つの応答メッセージの最大サイズ（バイト単位）；`0`（デフォルト）は制限なしを意味する。\n\n大きなメッセージは `RESOURCE_EXHAUSTED` 状態で呼び出しを終了するため、メモリが枯渇することはない。この制限はストリーミング呼び出しにも適用される。"

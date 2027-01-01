@@ -102,6 +102,14 @@
     A value of another type raises an \c ARROW-TYPE-ERROR exception that gives the column, the row (the first row is
     0), the type expected and the type found.  Strings are not converted to dates or binary values.
 
+    A date or duration that is out of the range of the type of its column raises an \c ARROW-TYPE-ERROR exception,
+    too.  A column of nanoseconds holds dates from 1677-09-21 to 2262-04-11 and durations of up to 292 years, a column
+    of microseconds about 292000 years in both directions.  Reading a duration of more than 2147483647 hours raises an
+    \c INVALID-DATE exception.
+
+    Date and timestamp columns (\c "date32", \c "date64", \c "timestamp") take absolute dates, and duration columns take
+    relative dates; the other kind raises an \c ARROW-TYPE-ERROR exception.
+
     A null value of a type with a fixed size, such as \c "fixed_size_list[N]", takes as much memory as another value;
     a null value of a type without a fixed size counts as 8 bytes.
     If the null values of a column would need more than 2147483647 bytes, an \c ARROW-BUILD-ERROR exception is raised.
@@ -111,7 +119,35 @@
     A record batch read from binary data is checked completely before it is returned: the lengths, offsets and
     dictionary indexes, that strings are valid UTF-8, that decimal values fit the precision of their column, and that
     times are within one day.  The fields of a schema read from binary data have the same limits as those in field
-    definitions, also the limit of 128 nested levels.  Invalid data raises an \c ARROW-IPC-ERROR exception.
+    definitions, also the limit of 128 nested levels, but a map counts as two levels here, as it is stored as a list of
+    structs.  Invalid data raises an \c ARROW-IPC-ERROR exception.
+
+    @section grpcarrowlimits Limits of Data Read
+
+    Two limits, the members of @ref Qore::Grpc::ArrowReadOptions "ArrowReadOptions", apply to a record batch that is
+    read from binary data, with their default values when no options are given; a value of 0 or less means no limit:
+
+    |!Member|!Default|!Meaning
+    |\c max_uncompressed_size|1 GiB|size in bytes of the uncompressed data of the batch
+    |\c max_converted_size|2 GiB|estimated size in bytes of the %Qore values made from the batch
+
+    Data that is not compressed is used in place and does not count for \c max_uncompressed_size; values that a
+    \c ColumnarResult uses without copying do not count for \c max_converted_size.  A record batch that exceeds a limit
+    raises an \c ARROW-IPC-ERROR exception: for \c max_uncompressed_size when it is read, and for
+    \c max_converted_size when its values are converted, for example by
+    @ref Qore::Grpc::ArrowRecordBatch::toRows() "ArrowRecordBatch::toRows()".
+
+    The size of converted values is counted for each call of a method that returns values of a batch, not for all
+    batches of a stream together.  Record batches that are made from %Qore values have no such limit.
+
+    The size is an estimate that is calculated from the types, the number and the lengths of the values; an integer
+    with more than 48 bits counts more than a smaller one.  The memory that is really used can differ from it by a
+    factor of about 1.5, depending on the kind of the values and on the memory allocator.
+
+    The limits are given as an argument when a batch is read from binary data, in \c arrow_read_options of
+    @ref Qore::Grpc::GrpcChannelOptions "GrpcChannelOptions" for the streams of a Flight client, or with the options
+    \c arrow_max_uncompressed_size and \c arrow_max_converted_size of a \c flight:// connection or of the
+    \c ArrowFlightDataProvider.
 
     @section grpcarrowworkflow Arrow Flight Workflow
 

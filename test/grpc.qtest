@@ -46,6 +46,8 @@ public class GrpcTest inherits QUnit::Test {
         # Find the test directory (where test.proto lives)
         test_dir = get_script_dir();
 
+        addTestCase("module version", \testModuleVersion());
+
         # ProtobufSchema tests (Phase 3)
         addTestCase("schema loading from file", \testSchemaLoadFile());
         addTestCase("schema loading from string", \testSchemaLoadString());
@@ -173,6 +175,21 @@ public class GrpcTest inherits QUnit::Test {
         addTestCase("client: connection refused", \testConnectionRefused());
 
         set_return_value(main());
+    }
+
+    # the module reports the version of its build: a package build gives it in QORE_GRPC_TEST_VERSION, as it runs the
+    # tests without the source tree; otherwise it is the one in CMakeLists.txt
+    testModuleVersion() {
+        *string version = ENV.QORE_GRPC_TEST_VERSION;
+        if (version.val()) {
+            assertEq(version, get_module_hash().grpc.version, "version of the package");
+            return;
+        }
+        string cmake = File::readTextFile(test_dir + "/../CMakeLists.txt");
+        *string major = (cmake =~ x/set\(VERSION_MAJOR ([0-9]+)\)/)[0];
+        *string minor = (cmake =~ x/set\(VERSION_MINOR ([0-9]+)\)/)[0];
+        *string patch = (cmake =~ x/set\(VERSION_PATCH ([0-9]+)\)/)[0];
+        assertEq(sprintf("%s.%s.%s", major, minor, patch), get_module_hash().grpc.version, "version of the build");
     }
 
     testSchemaLoadFile() {

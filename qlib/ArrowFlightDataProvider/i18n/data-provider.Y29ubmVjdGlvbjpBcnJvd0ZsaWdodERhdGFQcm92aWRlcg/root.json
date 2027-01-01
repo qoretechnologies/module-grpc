@@ -39,6 +39,30 @@
           "source": "The maximum size in bytes of the response body of a unary call, which is received into memory completely before it is decoded; `0` (the default) means no limit.\n\nA larger response ends the call with the `RESOURCE_EXHAUSTED` status.  The response of a streaming call is received one message at a time and is limited by `max_message_size` instead.",
           "message": "The maximum size in bytes of the response body of a unary call, which is received into memory completely before it is decoded; `0` (the default) means no limit.\n\nA larger response ends the call with the `RESOURCE_EXHAUSTED` status.  The response of a streaming call is received one message at a time and is limited by `max_message_size` instead."
         },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X3VuY29tcHJlc3NlZF9zaXpl.display_name": {
+          "source": "Max Arrow uncompressed size",
+          "message": "Max Arrow uncompressed size"
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X3VuY29tcHJlc3NlZF9zaXpl.short_desc": {
+          "source": "The maximum size of the uncompressed data of a record batch received",
+          "message": "The maximum size of the uncompressed data of a record batch received"
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X3VuY29tcHJlc3NlZF9zaXpl.desc": {
+          "source": "The maximum size in bytes of the uncompressed data of one compressed Arrow record batch received from the server; `0` means no limit; the default is `1073741824` (1 GiB).\n\nA larger record batch raises an `ARROW-IPC-ERROR` exception.",
+          "message": "The maximum size in bytes of the uncompressed data of one compressed Arrow record batch received from the server; `0` means no limit; the default is `1073741824` (1 GiB).\n\nA larger record batch raises an `ARROW-IPC-ERROR` exception."
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X2NvbnZlcnRlZF9zaXpl.display_name": {
+          "source": "Max Arrow converted size",
+          "message": "Max Arrow converted size"
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X2NvbnZlcnRlZF9zaXpl.short_desc": {
+          "source": "The maximum size of the values converted from a record batch received",
+          "message": "The maximum size of the values converted from a record batch received"
+        },
+        "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.YXJyb3dfbWF4X2NvbnZlcnRlZF9zaXpl.desc": {
+          "source": "The maximum estimated size in bytes of the values that are made from one Arrow record batch received from the server; `0` means no limit; the default is `2147483648` (2 GiB).\n\nA record batch whose values need more raises an `ARROW-IPC-ERROR` exception.",
+          "message": "The maximum estimated size in bytes of the values that are made from one Arrow record batch received from the server; `0` means no limit; the default is `2147483648` (2 GiB).\n\nA record batch whose values need more raises an `ARROW-IPC-ERROR` exception."
+        },
         "connection.QXJyb3dGbGlnaHREYXRhUHJvdmlkZXI.scheme.QXJyb3dGbGlnaHRDb25uZWN0aW9u.option.dGltZW91dF9tcw.display_name": {
           "source": "Timeout",
           "message": "Timeout"
