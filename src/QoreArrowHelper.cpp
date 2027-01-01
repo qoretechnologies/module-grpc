@@ -174,9 +174,9 @@ static bool getSecondsOfDay(const qore_tm& info, const char* column, size_t row,
 }
 
 //! Gets the days since the Unix epoch of the date in its own time zone
-/** @return false if the days are out of the range of a 32-bit integer
+/** @return false if the year is out of the range of struct tm
 */
-static bool getEpochDays(const DateTimeNode& dt, int32_t& days) {
+static bool getEpochDays(const DateTimeNode& dt, int64_t& days) {
     qore_tm info;
     dt.getInfo(info);
     int year;
@@ -187,9 +187,8 @@ static bool getEpochDays(const DateTimeNode& dt, int32_t& days) {
     tm_info.tm_year = year;
     tm_info.tm_mon = info.month - 1;
     tm_info.tm_mday = info.day;
-    int64_t epoch_days = static_cast<int64_t>(timegm(&tm_info)) / 86400;
-    days = static_cast<int32_t>(epoch_days);
-    return days == epoch_days;
+    days = static_cast<int64_t>(timegm(&tm_info)) / 86400;
+    return true;
 }
 
 //! Gets the time since the Unix epoch in the given unit
@@ -1639,7 +1638,8 @@ QoreValue QoreArrowHelper::scalarToQore(const std::shared_ptr<arrow::Array>& arr
 
 QoreListNode* QoreArrowHelper::arrayToList(const std::shared_ptr<arrow::Array>& array, QoreArrowBudget& budget,
         ExceptionSink* xsink) {
-    if (!budget.take(array->length(), QoreArrowBudget::getValueSize(*array->type()), xsink)) {
+    if (!budget.take(1, QoreArrowBudget::node_size, xsink)
+            || !budget.take(array->length(), QoreArrowBudget::getValueSize(*array->type()), xsink)) {
         return nullptr;
     }
     ReferenceHolder<QoreListNode> list(new QoreListNode(autoTypeInfo), xsink);
@@ -1828,14 +1828,16 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 return false;
             }
             if (dt) {
-                int32_t days;
+                int64_t epoch_days;
                 if (dt->isRelative()) {
                     return raiseRelativeDate(*type, column, row, xsink);
                 }
-                if (!getEpochDays(*dt, days)) {
+                if (!getEpochDays(*dt, epoch_days)
+                        || epoch_days < std::numeric_limits<int32_t>::min()
+                        || epoch_days > std::numeric_limits<int32_t>::max()) {
                     return raiseDateRange(*type, column, row, xsink);
                 }
-                status = static_cast<arrow::Date32Builder*>(builder)->Append(days);
+                status = static_cast<arrow::Date32Builder*>(builder)->Append(static_cast<int32_t>(epoch_days));
             } else {
                 return appendNull(builder, *type, column, row, null_bytes, xsink);
             }
@@ -1847,14 +1849,15 @@ bool QoreArrowHelper::appendToBuilder(arrow::ArrayBuilder* builder,
                 return false;
             }
             if (dt) {
-                int32_t days;
+                int64_t epoch_days;
                 if (dt->isRelative()) {
                     return raiseRelativeDate(*type, column, row, xsink);
                 }
-                if (!getEpochDays(*dt, days)) {
+                int64_t ms;
+                if (!getEpochDays(*dt, epoch_days)
+                        || __builtin_mul_overflow(epoch_days, static_cast<int64_t>(86400000), &ms)) {
                     return raiseDateRange(*type, column, row, xsink);
                 }
-                int64_t ms = static_cast<int64_t>(days) * 86400000;
                 status = static_cast<arrow::Date64Builder*>(builder)->Append(ms);
             } else {
                 return appendNull(builder, *type, column, row, null_bytes, xsink);
@@ -2292,10 +2295,8 @@ std::shared_ptr<arrow::RecordBatch> QoreArrowHelper::columnarResultToRecordBatch
     before the import, as for a conversion to a list.
 */
 static bool takeImportedValues(const arrow::Array& array, QoreArrowBudget& budget, ExceptionSink* xsink) {
-    if (!array.length()) {
-        return true;
-    }
-    if (!budget.take(array.length(), QoreArrowBudget::getValueSize(*array.type()), xsink)) {
+    if (!budget.take(1, QoreArrowBudget::node_size, xsink)
+            || !budget.take(array.length(), QoreArrowBudget::getValueSize(*array.type()), xsink)) {
         return false;
     }
     switch (array.type_id()) {
@@ -2323,12 +2324,13 @@ static bool takeImportedValues(const arrow::Array& array, QoreArrowBudget& budge
             return takeImportedValues(*static_cast<const arrow::LargeListArray&>(array).values(), budget, xsink);
         case arrow::Type::STRUCT: {
             const auto& struct_array = static_cast<const arrow::StructArray&>(array);
+            const int64_t member_count = array.length() ? array.length() : 1;
             for (int i = 0; i < struct_array.num_fields(); ++i) {
                 if (i && !(i % 100) && qore_check_cancel(xsink, "checking the size of Arrow struct values")) {
                     return false;
                 }
                 int64_t name_size = array.type()->field(i)->name().size();
-                if (!budget.take(array.length(), QoreArrowBudget::member_size + name_size, xsink)
+                if (!budget.take(member_count, QoreArrowBudget::member_size + name_size, xsink)
                         || !takeImportedValues(*struct_array.field(i), budget, xsink)) {
                     return false;
                 }

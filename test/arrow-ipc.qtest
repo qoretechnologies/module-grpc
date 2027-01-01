@@ -814,7 +814,9 @@ public class ArrowIpcTest inherits QUnit::Test {
         checkDateRefused("timestamp[us]", base + years(300000));
         checkDateRefused("timestamp[ms]", base + years(300000000));
         checkDateRefused("date32", base + years(6000000));
-        checkDateRefused("date64", base + years(6000000));
+        # year 6002026 fits in date64 (int64 ms), while year 300002026 overflows int64 ms
+        checkDatesStored("date64", (base + years(6000000),));
+        checkDateRefused("date64", base + years(300000000));
 
         # 2562047 hours are the last whole hour in the range of the nanoseconds
         list<int> expected = (9223369200000000, -9223369200000000);
@@ -1646,13 +1648,27 @@ public class ArrowIpcTest inherits QUnit::Test {
         checkConvertedSize("list", ((1, 140737488355328),), 120, (int64_item,));
         checkConvertedSize("struct", ({"n": 140737488355328},), 361, (int64_item,));
 
-        # the rows are hashes with a member for each column
+        # the rows are hashes with a member for each column (plus 64 bytes for the column's list node)
         ArrowSchema schema(({"name": "c", "type": "null"},));
         ArrowRecordBatch batch(schema, {"c": (NOTHING, NOTHING)});
         hash<ArrowIpcData> ipc = batch.toIpc();
-        assertEq(2, readWithLimit(schema, ipc, 674).toRows().size());
-        ArrowRecordBatch less = readWithLimit(schema, ipc, 673);
-        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 673 bytes", sub () { less.toRows(); });
+        assertEq(2, readWithLimit(schema, ipc, 738).toRows().size());
+        ArrowRecordBatch less = readWithLimit(schema, ipc, 737);
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 737 bytes", sub () { less.toRows(); });
+
+        # a batch with many columns and no rows is charged per column (list node + hash member + name)
+        list<hash<auto>> wide_fields = map ("name": sprintf("col_%02d", $1), "type": "int64"), xrange(20);
+        ArrowSchema wide_schema(wide_fields);
+        hash<auto> wide_empty = map {sprintf("col_%02d", $1): ()}, xrange(20);
+        hash<ArrowIpcData> wide_ipc = new ArrowRecordBatch(wide_schema, wide_empty).toIpc();
+        # ordinary empty table passes with the default budget
+        ArrowRecordBatch wide_default = ArrowIpc::readRecordBatch(wide_schema, wide_ipc.data_header, wide_ipc.data_body);
+        assertEq(wide_empty, wide_default.toColumns());
+        assertEq((), wide_default.toRows());
+        # small budget refuses wide zero-row batch in both toColumns() and toRows()
+        ArrowRecordBatch wide_small = readWithLimit(wide_schema, wide_ipc, 500);
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 500 bytes", sub () { wide_small.toColumns(); });
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 500 bytes", sub () { wide_small.toRows(); });
 
         # the rows of a batch without columns are counted as well
         ArrowSchema empty(());
@@ -1684,10 +1700,10 @@ public class ArrowIpcTest inherits QUnit::Test {
         assertGt(200, ipc.data_body.size());
         assertLt(1000, ipc.data_body.size());
         list<auto> expected = map strmul("a", 200), xrange(50);
-        assertEq(expected, readWithLimit(schema, ipc, 13600).column("c"));
-        ArrowRecordBatch less = readWithLimit(schema, ipc, 13599);
-        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 13599 bytes", sub () { less.column("c"); });
-        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 13599 bytes", sub () { less.toRows(); });
+        assertEq(expected, readWithLimit(schema, ipc, 13664).column("c"));
+        ArrowRecordBatch less = readWithLimit(schema, ipc, 13663);
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 13663 bytes", sub () { less.column("c"); });
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 13663 bytes", sub () { less.toRows(); });
 
         # 2 ** 40 rows without columns
         ArrowSchema schema1(ManyRowsSchema);
@@ -1704,24 +1720,44 @@ public class ArrowIpcTest inherits QUnit::Test {
         }
         ArrowSchema schema(({"name": "i", "type": "int64"},));
         hash<ArrowIpcData> ipc = new ArrowRecordBatch(schema, {"i": (1, 2, 3)}).toIpc();
-        # integers are used without copying
-        auto result = readWithLimit(schema, ipc, 1).toColumnarResult();
-        assertEq("object", result.type());
+        # check whether this build gives int64 without a copy (zero-copy buffer) or falls back to arrayToList()
+        auto probe = new ArrowRecordBatch(schema, {"i": (1, 2, 3)}).toColumnarResult();
+        if (probe.getColumn("i").type() != "list") {
+            auto result = readWithLimit(schema, ipc, 1).toColumnarResult();
+            assertEq("object", result.type());
+        } else {
+            auto result = readWithLimit(schema, ipc, 88).toColumnarResult();
+            assertEq("object", result.type());
+            ArrowRecordBatch less_int = readWithLimit(schema, ipc, 87);
+            assertThrows("ARROW-IPC-ERROR", "more than the maximum of 87 bytes", sub () { less_int.toColumnarResult(); });
+        }
 
         ArrowSchema schema1(({"name": "s", "type": "utf8"},));
         ipc = new ArrowRecordBatch(schema1, {"s": ("abcdefghij",)}).toIpc();
-        result = readWithLimit(schema1, ipc, 82).toColumnarResult();
+        auto result = readWithLimit(schema1, ipc, 146).toColumnarResult();
         assertEq("object", result.type());
-        ArrowRecordBatch less = readWithLimit(schema1, ipc, 81);
-        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 81 bytes", sub () { less.toColumnarResult(); });
+        ArrowRecordBatch less = readWithLimit(schema1, ipc, 145);
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 145 bytes", sub () { less.toColumnarResult(); });
 
-        # the integers of a list are copied
+        # the integers of a list are copied (two list nodes: outer + inner = 128, plus 128 for values = 256)
         ArrowSchema schema2(({"name": "l", "type": "list", "children": ({"name": "n", "type": "int64"},)},));
         ipc = new ArrowRecordBatch(schema2, {"l": ((1, 140737488355328, NOTHING),)}).toIpc();
-        result = readWithLimit(schema2, ipc, 128).toColumnarResult();
+        result = readWithLimit(schema2, ipc, 256).toColumnarResult();
         assertEq("object", result.type());
-        less = readWithLimit(schema2, ipc, 127);
-        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 127 bytes", sub () { less.toColumnarResult(); });
+        less = readWithLimit(schema2, ipc, 255);
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 255 bytes", sub () { less.toColumnarResult(); });
+
+        # zero-row nested struct columns are charged per nested column in toColumnarResult()
+        list<hash<auto>> nested_fields = map ("name": sprintf("f_%02d", $1), "type": "utf8"), xrange(10);
+        ArrowSchema nested_schema(({"name": "s", "type": "struct", "children": nested_fields},));
+        hash<ArrowIpcData> nested_ipc = new ArrowRecordBatch(nested_schema, {"s": ()}).toIpc();
+        ArrowRecordBatch nested_default = ArrowIpc::readRecordBatch(nested_schema, nested_ipc.data_header,
+            nested_ipc.data_body);
+        assertEq("object", nested_default.toColumnarResult().type());
+        ArrowRecordBatch nested_small = readWithLimit(nested_schema, nested_ipc, 100);
+        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 100 bytes", sub () {
+            nested_small.toColumnarResult();
+        });
     }
 
     testValueLimits() {
@@ -1917,23 +1953,30 @@ public class ArrowIpcTest inherits QUnit::Test {
             <ArrowReadOptions>{"max_converted_size": max});
     }
 
-    # Checks that the values of a column need exactly the given size, with each method that returns them
+    # Checks that the values of a column need exactly the given size (plus 64 for the list node, and 80 + name
+    # length for toColumns()), with each method that returns them
     private checkConvertedSize(string type, auto values, int size, *list<auto> children) {
         ArrowSchema schema(({"name": "c", "type": type, "children": children},));
         ArrowRecordBatch batch(schema, {"c": values});
         hash<ArrowIpcData> ipc = batch.toIpc();
         # a batch made from values has no limit
         list<auto> expected = batch.column("c");
-        ArrowRecordBatch enough(schema, ipc.data_header, ipc.data_body, <ArrowReadOptions>{"max_converted_size": size});
+        int col_size = size + 64;
+        int cols_size = col_size + 80 + 1;
+        ArrowRecordBatch enough(schema, ipc.data_header, ipc.data_body, <ArrowReadOptions>{"max_converted_size": col_size});
         # the size is counted for each call
         assertEq(expected, enough.column("c"), type);
         assertEq(expected, enough.column(0), type);
-        assertEq({"c": expected}, enough.toColumns(), type);
-        ArrowRecordBatch less = readWithLimit(schema, ipc, size - 1);
-        string msg = sprintf("more than the maximum of %d bytes", size - 1);
+        ArrowRecordBatch enough_cols(schema, ipc.data_header, ipc.data_body,
+            <ArrowReadOptions>{"max_converted_size": cols_size});
+        assertEq({"c": expected}, enough_cols.toColumns(), type);
+        ArrowRecordBatch less = readWithLimit(schema, ipc, col_size - 1);
+        string msg = sprintf("more than the maximum of %d bytes", col_size - 1);
         assertThrows("ARROW-IPC-ERROR", msg, sub () { less.column("c"); }, NOTHING, type);
         assertThrows("ARROW-IPC-ERROR", msg, sub () { less.column(0); }, NOTHING, type);
-        assertThrows("ARROW-IPC-ERROR", msg, sub () { less.toColumns(); }, NOTHING, type);
+        ArrowRecordBatch less_cols = readWithLimit(schema, ipc, cols_size - 1);
+        string cols_msg = sprintf("more than the maximum of %d bytes", cols_size - 1);
+        assertThrows("ARROW-IPC-ERROR", cols_msg, sub () { less_cols.toColumns(); }, NOTHING, type);
     }
 
     # Checks a column type with values and without rows

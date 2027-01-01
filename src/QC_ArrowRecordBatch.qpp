@@ -406,6 +406,9 @@ hash<auto> ArrowRecordBatch::toColumns() {
         }
         auto array = holder->batch->column(i);
         auto name = holder->batch->schema()->field(i)->name();
+        if (!budget.take(1, QoreArrowBudget::member_size + static_cast<int64_t>(name.size()), xsink)) {
+            return QoreValue();
+        }
         QoreListNode* list = QoreArrowHelper::arrayToList(array, budget, xsink);
         if (*xsink) {
             return QoreValue();
