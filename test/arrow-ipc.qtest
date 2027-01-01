@@ -837,7 +837,10 @@ public class ArrowIpcTest inherits QUnit::Test {
         checkDateRefused("duration[ns]", -2562048h);
         assertEq((9223372800000000,), getStoredDurations("duration[us]", (2562048h,)), "duration[us]");
         # INT64_MAX - 1 and INT64_MIN + 1 fit in duration[us]; the exact endpoints are refused because
-        # getRelativeMicroseconds() saturates overflowing durations to those same values
+        # getRelativeMicroseconds() saturates overflowing durations to those same values.
+        # Reading these values back via column()/getStoredDurations() is not possible because
+        # DateTimeNode::makeRelativeFromSeconds() overflows its 32-bit hour field (~2.56e9 > INT32_MAX)
+        # and raises INVALID-DATE; check that the batch stores both values.
         date max_us_minus_1 = days(106751991) + microseconds(14454775806);
         date max_us = days(106751991) + microseconds(14454775807);
         date min_us_plus_1 = days(-106751991) + microseconds(-14454775807);
@@ -1753,7 +1756,7 @@ public class ArrowIpcTest inherits QUnit::Test {
             unlimited = ArrowIpc::readRecordBatch(schema, header, body,
                 <ArrowReadOptions>{"max_uncompressed_size": 0});
         } catch (hash<ExceptionInfo> ex) {
-            if (ex.err == "ARROW-IPC-ERROR" && ex.desc =~ /not built|NotImplemented|unsupported/i) {
+            if (ex.err == "ARROW-IPC-ERROR" && ex.desc =~ /not built|NotImplemented/i) {
                 testSkip("this build's Arrow lacks ZSTD codec support");
             }
             rethrow;
@@ -1804,26 +1807,50 @@ public class ArrowIpcTest inherits QUnit::Test {
         ArrowRecordBatch less = readWithLimit(schema1, ipc, 145);
         assertThrows("ARROW-IPC-ERROR", "more than the maximum of 145 bytes", sub () { less.toColumnarResult(); });
 
-        # the integers of a list are copied (256 bytes with C Data interop, 192 bytes through arrayToList())
+        # the integers of a list are copied: 256 bytes with Arrow C Data interop (outer node 64 + list value 64 +
+        # inner values node 64 + 3 * 8 + large int node 40), or 192 bytes via arrayToList() fallback (no inner values
+        # node). Distinguish the two builds by the list cost, never by the struct's own cost.
         ArrowSchema schema2(({"name": "l", "type": "list", "children": ({"name": "n", "type": "int64"},)},));
         ipc = new ArrowRecordBatch(schema2, {"l": ((1, 140737488355328, NOTHING),)}).toIpc();
-        result = readWithLimit(schema2, ipc, 256).toColumnarResult();
-        assertEq("object", result.type());
-        less = readWithLimit(schema2, ipc, 191);
-        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 191 bytes", sub () { less.toColumnarResult(); });
+        bool cdata_interop = False;
+        try {
+            result = readWithLimit(schema2, ipc, 192).toColumnarResult();
+            assertEq("object", result.type());
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err != "ARROW-IPC-ERROR") {
+                rethrow;
+            }
+            cdata_interop = True;
+        }
+        if (cdata_interop) {
+            result = readWithLimit(schema2, ipc, 256).toColumnarResult();
+            assertEq("object", result.type());
+            less = readWithLimit(schema2, ipc, 255);
+            assertThrows("ARROW-IPC-ERROR", "more than the maximum of 255 bytes", sub () { less.toColumnarResult(); });
+        } else {
+            less = readWithLimit(schema2, ipc, 191);
+            assertThrows("ARROW-IPC-ERROR", "more than the maximum of 191 bytes", sub () { less.toColumnarResult(); });
+        }
 
-        # zero-row nested struct columns are charged in toColumnarResult() (over 1000 bytes with C Data interop,
-        # 64 bytes through arrayToList())
+        # zero-row nested struct columns are charged per nested column in toColumnarResult():
+        # with C Data interop: outer node (64) + 10 * (member_size (80) + 4-byte name + child node (64)) = 1544;
+        # with arrayToList() fallback: outer list node (64) only.
         list<hash<auto>> nested_fields = map ("name": sprintf("f_%02d", $1), "type": "utf8"), xrange(10);
         ArrowSchema nested_schema(({"name": "s", "type": "struct", "children": nested_fields},));
         hash<ArrowIpcData> nested_ipc = new ArrowRecordBatch(nested_schema, {"s": ()}).toIpc();
-        ArrowRecordBatch nested_default = ArrowIpc::readRecordBatch(nested_schema, nested_ipc.data_header,
-            nested_ipc.data_body);
-        assertEq("object", nested_default.toColumnarResult().type());
-        ArrowRecordBatch nested_small = readWithLimit(nested_schema, nested_ipc, 63);
-        assertThrows("ARROW-IPC-ERROR", "more than the maximum of 63 bytes", sub () {
-            nested_small.toColumnarResult();
-        });
+        if (cdata_interop) {
+            assertEq("object", readWithLimit(nested_schema, nested_ipc, 1544).toColumnarResult().type());
+            ArrowRecordBatch nested_small = readWithLimit(nested_schema, nested_ipc, 1543);
+            assertThrows("ARROW-IPC-ERROR", "more than the maximum of 1543 bytes", sub () {
+                nested_small.toColumnarResult();
+            });
+        } else {
+            assertEq("object", readWithLimit(nested_schema, nested_ipc, 64).toColumnarResult().type());
+            ArrowRecordBatch nested_small = readWithLimit(nested_schema, nested_ipc, 63);
+            assertThrows("ARROW-IPC-ERROR", "more than the maximum of 63 bytes", sub () {
+                nested_small.toColumnarResult();
+            });
+        }
     }
 
     testValueLimits() {
